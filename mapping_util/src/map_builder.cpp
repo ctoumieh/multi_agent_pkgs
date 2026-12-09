@@ -435,7 +435,7 @@ void MapBuilder::PointCloudCallback(
 
   std::vector<int8_t> &accum_data = vg_accum.GetData();
   std::vector<int8_t> &drone_data = vg_drone.GetData();
-  const int dx = dim_curr[0], dy = dim_curr[1];
+  const int dx = dim_curr[0], dy = dim_curr[1], dz = dim_curr[2];
   const size_t dxy = static_cast<size_t>(dx) * dy;
 
   std::atomic<int> points_filtered{0};
@@ -453,6 +453,11 @@ void MapBuilder::PointCloudCallback(
     const int i = static_cast<int>((px - ox) * inv_vs),
               j = static_cast<int>((py - oy) * inv_vs),
               k = static_cast<int>((pz - oz) * inv_vs);
+    // A point within a float's rounding of the grid's upper limit passes the test above and still gets the index one past the
+    // last voxel (origin -0.6, 20 voxels of 0.2: the float just below 3.4 gives 20): the counters below were then read and
+    // incremented up to one z-layer past the end of their arrays.
+    if (i >= dx || j >= dy || k >= dz)
+      continue;
     const size_t idx = i + j * dx + k * dxy;
 
     if (accum_data[idx] < 127) {
