@@ -381,10 +381,15 @@ void MapBuilder::PointCloudCallback(
 
   for (const auto &frame : swarm_frames_) {
     try {
-      // Increase timeout to 15ms for swarm TFs which can be slightly delayed
+      // No waiting for another drone's pose. A cloud is 0.2-0.3 s old when it gets here and the poses arrive 20-50 ms after
+      // their stamps, so the sample for the cloud's stamp is in the buffer, or it is not coming (no relloc lock on that drone
+      // yet, drone not flying, radio gap). With the 15-ms timeout that was here, tf2 slept 20 ms per cloud for every drone
+      // without a frame: with two of them the map builder fell behind the depth node and, its queue holding 10 clouds, took
+      // up clouds 0.6-1.3 s old from the ground until 3 s after take-off, so the drone filter started about 1 s after the
+      // first pose arrived instead of 0.3 s (bench replays of the three-drone flight of 8 Dec 2026; without the wait the
+      // clouds were 0.2-0.35 s old).
       auto t =
-          tf_buffer_->lookupTransform(world_frame_, frame, msg->header.stamp,
-                                      rclcpp::Duration::from_seconds(0.015));
+          tf_buffer_->lookupTransform(world_frame_, frame, msg->header.stamp);
       Eigen::Vector3d d_world(t.transform.translation.x,
                               t.transform.translation.y,
                               t.transform.translation.z);
