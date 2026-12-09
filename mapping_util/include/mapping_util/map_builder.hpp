@@ -109,6 +109,8 @@ private:
   bool use_vision_;
   bool save_stats_; // Flag to enable saving
   std::vector<std::string> swarm_frames_;
+  bool drone_filter_sphere_ = true;
+  double drone_sphere_radius_ = 0.35;
   double filter_radius_;
   double drone_depth_min_, drone_depth_max_;
 

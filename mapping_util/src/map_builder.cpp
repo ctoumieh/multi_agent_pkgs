@@ -205,6 +205,19 @@ void MapBuilder::DeclareRosParameters() {
   declare_parameter("filter_radius", 0.45);
   declare_parameter("drone_depth_min", 0.4);
   declare_parameter("drone_depth_max", 1.2);
+  // How the points of the other drones are recognised: "sphere" (the points within drone_sphere_radius of the drone's /tf
+  // position) or "pyramid" (the earlier rule: a square pyramid per camera window around the line of sight to that position:
+  // filter_radius, drone_depth_min, drone_depth_max). Measured on the three-drone flight of 8 Dec 2026 (two observers, this
+  // map builder, min_points_per_voxel 10, depth points with trust >= 0.5): without a filter a drone has a false voxel within
+  // 0.5 m of it in 16 % of the views. The pyramid brings that to 0.03 % but also takes 5-9 real voxels out of every map
+  // (220-390 points per view farther than 1 m from the drone, half of them through camera windows that cannot see the
+  // drone: a pyramid is built for every window the drone is in front of, and at a grazing angle it opens into a slab metres
+  // away). A sphere costs no measurable real voxels. By radius: 0.25 m 2.3 % of the views, 0.30 m 0.8 %, 0.35 m 0.16 %
+  // (three single voxels in two 92-s flights, 2.5-4 m from the observer, gone after 0.1-0.4 s), 0.50 m 0.11 %,
+  // 0.65-0.80 m 0.03 %; from 0.25 m on, no false voxel came within 1 m of the observer itself. A drone's points lie a
+  // median 0.15 m from its /tf position, 90 % within 0.26 m, 99 % within 0.50 m.
+  declare_parameter("drone_filter_shape", "sphere");
+  declare_parameter("drone_sphere_radius", 0.35);
 }
 
 void MapBuilder::InitializeRosParameters() {
@@ -242,6 +255,8 @@ void MapBuilder::InitializeRosParameters() {
   filter_radius_ = get_parameter("filter_radius").as_double();
   drone_depth_min_ = get_parameter("drone_depth_min").as_double();
   drone_depth_max_ = get_parameter("drone_depth_max").as_double();
+  drone_filter_sphere_ = get_parameter("drone_filter_shape").as_string() == "sphere";
+  drone_sphere_radius_ = get_parameter("drone_sphere_radius").as_double();
 
   swarm_frames_.erase(
       std::remove(swarm_frames_.begin(), swarm_frames_.end(), agent_frame_),
@@ -377,6 +392,10 @@ void MapBuilder::PointCloudCallback(
     float z_min, z_max;
   };
   std::vector<DroneFilter> drone_filters;
+  struct DroneSphere {
+    float x, y, z, r2;
+  };
+  std::vector<DroneSphere> drone_spheres;
   const float s = static_cast<float>(filter_radius_);
 
   for (const auto &frame : swarm_frames_) {
@@ -393,6 +412,14 @@ void MapBuilder::PointCloudCallback(
       Eigen::Vector3d d_world(t.transform.translation.x,
                               t.transform.translation.y,
                               t.transform.translation.z);
+
+      if (drone_filter_sphere_) {
+        const float r = static_cast<float>(drone_sphere_radius_);
+        drone_spheres.push_back({static_cast<float>(d_world.x()),
+                                 static_cast<float>(d_world.y()),
+                                 static_cast<float>(d_world.z()), r * r});
+        continue;
+      }
 
       for (size_t c_idx = 0; c_idx < cameras_.size(); ++c_idx) {
         const auto &camera_info = cameras_[c_idx];
@@ -468,6 +495,23 @@ void MapBuilder::PointCloudCallback(
     if (accum_data[idx] < 127) {
 #pragma omp atomic
       accum_data[idx]++;
+    }
+
+    bool in_sphere = false;
+    for (const auto &sp : drone_spheres) {
+      const float ddx = px - sp.x, ddy = py - sp.y, ddz = pz - sp.z;
+      if (ddx * ddx + ddy * ddy + ddz * ddz <= sp.r2) {
+        in_sphere = true;
+        break;
+      }
+    }
+    if (in_sphere) {
+      points_filtered++;
+      if (drone_data[idx] < 127) {
+#pragma omp atomic
+        drone_data[idx]++;
+      }
+      continue;
     }
 
     for (const auto &f : drone_filters) {
