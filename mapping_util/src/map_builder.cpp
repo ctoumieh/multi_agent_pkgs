@@ -2,6 +2,17 @@
 #include <algorithm>
 #include <cstring>
 
+namespace {
+// +1 on a point counter, saturating at 127, safe when several threads count into the same voxel: the counters used to be raised by
+// a test (< 127) and an atomic increment, two steps, so two threads that both saw 126 took the counter to 128, which wraps to -128
+// in an int8_t: a voxel with that many points (a surface next to the drone) then counted as empty for that cloud and was cleared.
+inline void CountPoint(int8_t *c) {
+  int8_t old = __atomic_load_n(c, __ATOMIC_RELAXED);
+  while (old < 127 && !__atomic_compare_exchange_n(c, &old, static_cast<int8_t>(old + 1), true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+  }
+}
+}  // namespace
+
 namespace mapping_util {
 
 // =============================================================================
@@ -600,10 +611,7 @@ void MapBuilder::PointCloudCallback(
       continue;
     const size_t idx = i + j * dx + k * dxy;
 
-    if (accum_data[idx] < 127) {
-#pragma omp atomic
-      accum_data[idx]++;
-    }
+    CountPoint(&accum_data[idx]);
 
     bool in_sphere = false;
     for (const auto &sp : drone_spheres) {
@@ -615,10 +623,7 @@ void MapBuilder::PointCloudCallback(
     }
     if (in_sphere) {
       points_filtered++;
-      if (drone_data[idx] < 127) {
-#pragma omp atomic
-        drone_data[idx]++;
-      }
+      CountPoint(&drone_data[idx]);
       continue;
     }
 
@@ -639,10 +644,7 @@ void MapBuilder::PointCloudCallback(
         if (std::abs(pcx - d_ray_x) <= allowed_w &&
             std::abs(pcy - d_ray_y) <= allowed_w) {
           points_filtered++;
-          if (drone_data[idx] < 127) {
-#pragma omp atomic
-            drone_data[idx]++;
-          }
+          CountPoint(&drone_data[idx]);
           break;
         }
       }
