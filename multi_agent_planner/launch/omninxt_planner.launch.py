@@ -61,6 +61,9 @@ def launch_nodes(context, *args, **kwargs):
     n_it_decomp = 72 # 42 for 0.3 voxel size
     potential_dist_max = 1.2
     potential_speed_max = 2.0
+    # the map builder's OpenMP threads (0: all 8 cores); with 2 the cloud's transform took 1.0 instead of 2.3 ms in the full stack
+    # and the rays 9.9 instead of 7.5 ms, on 2 cores instead of 8 beside the real-time programs
+    map_threads = 2
     use_mapping_util = True
     free_grid = False
     save_stats = True
@@ -89,6 +92,7 @@ def launch_nodes(context, *args, **kwargs):
                 {'potential_dist': potential_dist},
                 {'potential_dist_max': potential_dist_max},
                 {'potential_speed_max': potential_speed_max},
+                {'map_threads': map_threads},
                 {'free_grid': free_grid},
                 {'use_vision': use_vision},
                 {'pointcloud_topic': pointcloud_topic},

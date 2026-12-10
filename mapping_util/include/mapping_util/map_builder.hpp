@@ -31,6 +31,9 @@
 // Include the service for real vision
 #include "depth_estimation_ros2/msg/camera_info.hpp"
 #include "depth_estimation_ros2/srv/get_camera_info.hpp"
+#include "free_space.hpp"
+#include "grid_passes.hpp"
+#include <memory>
 
 namespace mapping_util {
 class MapBuilder : public ::rclcpp::Node {
@@ -139,6 +142,14 @@ private:
 
   std::vector<depth_estimation_ros2::msg::CameraInfo> cameras_;
   std::vector<Eigen::Isometry3d> cameras_in_local_grid_;
+
+  // the map builder's OpenMP threads (map_threads, 0 = OpenMP's default) and the planner's grid by separable passes where NEON
+  // is there (grid_passes.hpp)
+  int map_threads_ = 0;
+#if defined(MAPPING_UTIL_GRID_PASSES)
+  std::unique_ptr<grid::PostCtx> grid_post_;
+  bool grid_passes_off_ = false;
+#endif
 
   // --- TIMING VECTORS ---
   // Vision pipeline timing (detailed)

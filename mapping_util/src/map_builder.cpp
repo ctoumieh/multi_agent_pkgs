@@ -320,6 +320,8 @@ void MapBuilder::DeclareRosParameters() {
   declare_parameter("limited_fov", true);
   declare_parameter("use_vision", false);
   declare_parameter("save_stats", false); // Default to false
+  // the map builder's OpenMP threads (0 = OpenMP's default)
+  declare_parameter("map_threads", 0);
   declare_parameter("swarm_frames", std::vector<std::string>());
   declare_parameter("filter_radius", 0.45);
   declare_parameter("drone_depth_min", 0.4);
@@ -356,6 +358,16 @@ void MapBuilder::InitializeRosParameters() {
   min_points_per_voxel_ = get_parameter("min_points_per_voxel").as_int();
   voxel_min_val_ = get_parameter("voxel_min_val").as_int();
   voxel_max_val_ = get_parameter("voxel_max_val").as_int();
+  {
+    map_threads_ = get_parameter("map_threads").as_int();
+    if (map_threads_ > 0) omp_set_num_threads(map_threads_);
+#if defined(MAPPING_UTIL_GRID_PASSES)
+    const char *grid_steps = "separable passes";
+#else
+    const char *grid_steps = "the builder's own steps";
+#endif
+    RCLCPP_INFO(get_logger(), "map builder: %d threads, the planner's grid by %s", omp_get_max_threads(), grid_steps);
+  }
   occupied_threshold_ = get_parameter("occupied_threshold").as_int();
   free_threshold_ = get_parameter("free_threshold").as_int();
   inflation_dist_ = get_parameter("inflation_dist").as_double();
@@ -657,33 +669,13 @@ void MapBuilder::PointCloudCallback(
           .count());
 
   // ==================== TIMED SECTION: Raycast Logic Grid Setup
-  // ==================== We create a single grid to handle ray stopping logic.
-  // -1: Unknown (default)
-  // 100: Hits (Drones OR Static Obstacles) - Ray stops here
-  // 0: Cleared (marked during raycasting)
+  // The stop grid of the rays: 100 where the cloud has a point (any point, the other drones' too, so the unknown shadow behind
+  // a drone is kept), -1 elsewhere. The free space then turns -1 into 0 (cleared).
   auto t_start_ray_setup = std::chrono::high_resolution_clock::now();
-
-  // Initialize with -1 (Unknown)
-  ::voxel_grid_util::VoxelGrid vg_raycast_logic(origin_curr, dim_curr,
-                                                vox_size_curr, false);
-
-  // Fill Stop Grid: Mark ANY point (drone or static) as a hit (100)
-  for (int i = 0; i < dim_curr[0]; i++) {
-    for (int j = 0; j < dim_curr[1]; j++) {
-      for (int k = 0; k < dim_curr[2]; k++) {
-        Eigen::Vector3i c(i, j, k);
-        // Optimization: Check accum directly. If there are points, it's a stop.
-        // This ensures the raycaster stops at drones, preserving the unknown
-        // shadow behind them.
-        if (vg_accum.GetVoxelInt(c) > 0) {
-          vg_raycast_logic.SetVoxelInt(c, 100);
-        } else {
-          vg_raycast_logic.SetVoxelInt(c, -1);
-        }
-      }
-    }
-  }
-
+  const size_t n_vox = static_cast<size_t>(dx) * dy * dz;
+  std::vector<int8_t> &counters = voxel_grid_curr_.GetData();
+  std::vector<int8_t> stop(n_vox);
+  fs::RaysStop(accum_data.data(), stop.data(), n_vox);
   auto t_end_ray_setup = std::chrono::high_resolution_clock::now();
   obstacle_map_comp_time_.push_back(std::chrono::duration<double, std::milli>(
                                         t_end_ray_setup - t_start_ray_setup)
@@ -713,110 +705,86 @@ void MapBuilder::PointCloudCallback(
           .count());
 
   // ==================== TIMED SECTION: Raycast ====================
+  // The free space: the rays turn -1 into 0 along their path, up to the first voxel with points (RaycastAndClearVision).
   auto t_start_ray = std::chrono::high_resolution_clock::now();
-
-  // This function now modifies vg_raycast_logic:
-  // It turns -1s into 0s along the ray path.
-  // It leaves 100s as 100s (stops).
-  RaycastAndClearVision(vg_raycast_logic,
-                        voxel_grid_curr_.GetCoordLocal(pos_curr));
-
+  {
+    ::voxel_grid_util::VoxelGrid vg_raycast_logic(origin_curr, dim_curr, vox_size_curr, stop);
+    RaycastAndClearVision(vg_raycast_logic,
+                          voxel_grid_curr_.GetCoordLocal(pos_curr));
+    stop.swap(vg_raycast_logic.GetData());
+  }
   auto t_end_ray = std::chrono::high_resolution_clock::now();
   raycast_comp_time_.push_back(
       std::chrono::duration<double, std::milli>(t_end_ray - t_start_ray)
           .count());
 
   // ==================== TIMED SECTION: Map Update (The "Merge")
-  // ==================== This loop integrates the raycast results into the
-  // persistent map. It replaces the old filtering logic by checking counts only
-  // when necessary.
+  // A voxel with points: +1 when >= min_points_per_voxel of them are not from another drone (a drone's own points change
+  // nothing); a cleared voxel: -1; any other: unchanged (behind a wall or a drone).
   auto t_start_merge = std::chrono::high_resolution_clock::now();
-
-  for (int i = 0; i < dim_curr[0]; i++) {
-    for (int j = 0; j < dim_curr[1]; j++) {
-      for (int k = 0; k < dim_curr[2]; k++) {
-        Eigen::Vector3i coord(i, j, k);
-        int ray_status = vg_raycast_logic.GetVoxelInt(coord);
-
-        // 1. OPTIMIZATION: If Ray Status is Unknown (-1), SKIP.
-        // This means the voxel was behind a wall or a drone. We change nothing.
-        if (ray_status == -1)
-          continue;
-
-        int curr_val = voxel_grid_curr_.GetVoxelInt(coord);
-
-        // 2. OCCUPIED CASE: The ray hit something here (100).
-        if (ray_status == 100) {
-          // NOW we check: Is it a wall or a drone?
-          int static_points =
-              vg_accum.GetVoxelInt(coord) - vg_drone.GetVoxelInt(coord);
-
-          if (static_points >= min_points_per_voxel_) {
-            // It's a real wall -> Increment Occupancy
-            voxel_grid_curr_.SetVoxelInt(
-                coord, std::min(voxel_max_val_, curr_val + 1));
-          }
-          // If static_points < min, it was a drone.
-          // We do NOTHING (treat as unknown), preserving the map's existing
-          // state.
-        }
-        // 3. FREE CASE: The ray cleared this voxel.
-        else if (ray_status == 0) {
-          // Mark as Free
-          voxel_grid_curr_.SetVoxelInt(coord,
-                                       std::max(voxel_min_val_, curr_val - 1));
-        }
-      }
-    }
-  }
-
+  fs::MergeStatus(stop.data(), accum_data.data(), drone_data.data(), counters.data(), n_vox,
+                  min_points_per_voxel_, voxel_min_val_, voxel_max_val_);
   auto t_end_merge = std::chrono::high_resolution_clock::now();
   merge_comp_time_.push_back(
       std::chrono::duration<double, std::milli>(t_end_merge - t_start_merge)
           .count());
 
-  auto t_start_thresh = std::chrono::high_resolution_clock::now();
+  // ==================== The planner's grid: classification, unknown margin, inflation, potential field
   ::voxel_grid_util::VoxelGrid voxel_grid(origin_curr, dim_curr, vox_size_curr,
                                           true);
-  for (int i = 0; i < dim_curr[0]; i++) {
-    for (int j = 0; j < dim_curr[1]; j++) {
-      for (int k = 0; k < dim_curr[2]; k++) {
-        Eigen::Vector3i c(i, j, k);
-        int val = voxel_grid_curr_.GetVoxelInt(c);
-        if (val >= occupied_threshold_)
-          voxel_grid.SetVoxelInt(c, 100);
-        else if (val <= free_threshold_)
-          voxel_grid.SetVoxelInt(c, 0);
-        else
-          voxel_grid.SetVoxelInt(c, -1);
-      }
+  bool grid_done = false;
+#if defined(MAPPING_UTIL_GRID_PASSES)
+  if (!grid_passes_off_) {
+    try {
+      if (!grid_post_ || grid_post_->g.nx != dx || grid_post_->g.ny != dy || grid_post_->g.nz != dz)
+        grid_post_ = std::make_unique<grid::PostCtx>(grid::G{dx, dy, dz, dxy, n_vox}, vox_size_curr, inflation_dist_,
+                                                     potential_dist_, potential_pow_);
+      grid_post_->run(counters.data(), voxel_grid.GetData().data(), occupied_threshold_, free_threshold_);
+      threshold_comp_time_.push_back(grid_post_->ms[0]);
+      uncertain_comp_time_.push_back(grid_post_->ms[1]);
+      inflate_comp_time_.push_back(grid_post_->ms[2]);
+      potential_field_comp_time_.push_back(grid_post_->ms[3]);
+      grid_done = true;
+    } catch (const std::exception &e) {   // masks or grid outside what the byte passes take: the builder's own steps from now on
+      RCLCPP_ERROR(get_logger(), "the planner's grid by separable passes: %s; using the builder's own steps", e.what());
+      grid_passes_off_ = true;
+      grid_post_.reset();
     }
   }
-  auto t_end_thresh = std::chrono::high_resolution_clock::now();
-  threshold_comp_time_.push_back(
-      std::chrono::duration<double, std::milli>(t_end_thresh - t_start_thresh)
-          .count());
+#endif
+  if (!grid_done) {
+    auto t_start_thresh = std::chrono::high_resolution_clock::now();
+    {
+      int8_t *out = voxel_grid.GetData().data();
+      for (size_t i = 0; i < n_vox; i++)
+        out[i] = counters[i] >= occupied_threshold_ ? 100 : (counters[i] <= free_threshold_ ? 0 : -1);
+    }
+    auto t_end_thresh = std::chrono::high_resolution_clock::now();
+    threshold_comp_time_.push_back(
+        std::chrono::duration<double, std::milli>(t_end_thresh - t_start_thresh)
+            .count());
 
-  auto t_start_unk = std::chrono::high_resolution_clock::now();
-  SetUncertainToUnknown(voxel_grid);
-  auto t_end_unk = std::chrono::high_resolution_clock::now();
-  uncertain_comp_time_.push_back(
-      std::chrono::duration<double, std::milli>(t_end_unk - t_start_unk)
-          .count());
+    auto t_start_unk = std::chrono::high_resolution_clock::now();
+    SetUncertainToUnknown(voxel_grid);
+    auto t_end_unk = std::chrono::high_resolution_clock::now();
+    uncertain_comp_time_.push_back(
+        std::chrono::duration<double, std::milli>(t_end_unk - t_start_unk)
+            .count());
 
-  auto t_start_inf = std::chrono::high_resolution_clock::now();
-  voxel_grid.InflateObstacles(inflation_dist_);
-  auto t_end_inf = std::chrono::high_resolution_clock::now();
-  inflate_comp_time_.push_back(
-      std::chrono::duration<double, std::milli>(t_end_inf - t_start_inf)
-          .count());
+    auto t_start_inf = std::chrono::high_resolution_clock::now();
+    voxel_grid.InflateObstacles(inflation_dist_);
+    auto t_end_inf = std::chrono::high_resolution_clock::now();
+    inflate_comp_time_.push_back(
+        std::chrono::duration<double, std::milli>(t_end_inf - t_start_inf)
+            .count());
 
-  auto t_start_pot = std::chrono::high_resolution_clock::now();
-  CreatePotentialFieldParallel(voxel_grid, potential_dist_, potential_pow_);
-  auto t_end_pot = std::chrono::high_resolution_clock::now();
-  potential_field_comp_time_.push_back(
-      std::chrono::duration<double, std::milli>(t_end_pot - t_start_pot)
-          .count());
+    auto t_start_pot = std::chrono::high_resolution_clock::now();
+    CreatePotentialFieldParallel(voxel_grid, potential_dist_, potential_pow_);
+    auto t_end_pot = std::chrono::high_resolution_clock::now();
+    potential_field_comp_time_.push_back(
+        std::chrono::duration<double, std::milli>(t_end_pot - t_start_pot)
+            .count());
+  }
 
   ::env_builder_msgs::msg::VoxelGridStamped vg_msg_stamped;
   vg_msg_stamped.voxel_grid = ConvertVGUtilToVGMsg(voxel_grid);
