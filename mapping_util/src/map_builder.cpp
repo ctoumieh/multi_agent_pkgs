@@ -1,4 +1,6 @@
 #include "map_builder.hpp"
+#include <algorithm>
+#include <cstring>
 
 namespace mapping_util {
 
@@ -829,15 +831,19 @@ void MapBuilder::PointCloudCallback(
   if (shift.norm() > 0) {
     Eigen::Vector3d n_o = origin_curr + shift.cast<double>() * vox_size_curr;
     Eigen::Vector3i s_d = dim_curr;
+    // The voxels that enter the window keep 0, no evidence (unknown). They used to get GetVoxelInt() of a coordinate outside the old
+    // grid, -1, which with free_threshold -1 published every entering voxel as FREE before any camera had seen it. The part that
+    // stays is copied row by row (x is contiguous) instead of voxel by voxel.
     ::voxel_grid_util::VoxelGrid shifted_grid(n_o, s_d, vox_size_curr, true);
-    for (int i = 0; i < dim_curr[0]; i++) {
-      for (int j = 0; j < dim_curr[1]; j++) {
-        for (int k = 0; k < dim_curr[2]; k++) {
-          Eigen::Vector3i nc(i, j, k);
-          Eigen::Vector3i oc = nc + shift;
-          shifted_grid.SetVoxelInt(nc, voxel_grid_curr_.GetVoxelInt(oc));
-        }
-      }
+    const int dx = dim_curr[0], dy = dim_curr[1], dz = dim_curr[2];
+    const int i0 = std::max(0, -shift[0]), i1 = std::min(dx, dx - shift[0]);
+    if (i0 < i1) {
+      const std::vector<int8_t> &src = voxel_grid_curr_.GetData();
+      std::vector<int8_t> &dst = shifted_grid.GetData();
+      for (int k = std::max(0, -shift[2]); k < std::min(dz, dz - shift[2]); k++)
+        for (int j = std::max(0, -shift[1]); j < std::min(dy, dy - shift[1]); j++)
+          std::memcpy(&dst[i0 + size_t(j) * dx + size_t(k) * dx * dy],
+                      &src[i0 + shift[0] + size_t(j + shift[1]) * dx + size_t(k + shift[2]) * dx * dy], size_t(i1 - i0));
     }
     voxel_grid_curr_ = shifted_grid;
   }
