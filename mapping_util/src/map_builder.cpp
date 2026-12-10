@@ -8,8 +8,8 @@ namespace mapping_util {
 // This version: 1) collects occupied voxels, 2) parallel applies mask
 // Uses atomic CAS loop to safely compute max without race conditions
 // =============================================================================
-void CreatePotentialFieldParallel(::voxel_grid_util::VoxelGrid &vg,
-                                  double potential_dist, double pow_val) {
+static void CreatePotentialFieldMask(::voxel_grid_util::VoxelGrid &vg,
+                                     double potential_dist, double pow_val) {
   const Eigen::Vector3i dim = vg.GetDim();
   const double vox_size = vg.GetVoxSize();
   std::vector<int8_t> &data = vg.GetData();
@@ -100,6 +100,112 @@ void CreatePotentialFieldParallel(::voxel_grid_util::VoxelGrid &vg,
         }
         // 'current' now contains the updated value, loop re-checks condition
       }
+    }
+  }
+}
+
+// 1-D squared distance transform (Felzenszwalb and Huttenlocher, "Distance Transforms of Sampled Functions", 2012) of f over n
+// samples with the given stride: f = 0 at an occupied voxel, EDT_FAR elsewhere. All values are integers below 2^53, so every
+// minimum is exact; v, z are scratch arrays of n and n + 1 entries.
+static const double EDT_FAR = 1e9;
+static void Edt1D(double *f, int n, size_t stride, int *v, double *z, double *d) {
+  int k = 0;
+  v[0] = 0;
+  z[0] = -1e300;
+  z[1] = 1e300;
+  for (int q = 1; q < n; q++) {
+    const double fq = f[q * stride] + double(q) * q;
+    double s = (fq - (f[v[k] * stride] + double(v[k]) * v[k])) / (2.0 * q - 2.0 * v[k]);
+    while (s <= z[k]) {
+      k--;
+      s = (fq - (f[v[k] * stride] + double(v[k]) * v[k])) / (2.0 * q - 2.0 * v[k]);
+    }
+    k++;
+    v[k] = q;
+    z[k] = s;
+    z[k + 1] = 1e300;
+  }
+  k = 0;
+  for (int q = 0; q < n; q++) {
+    while (z[k + 1] < q)
+      k++;
+    const double dq = q - v[k];
+    d[q] = dq * dq + f[v[k] * stride];
+  }
+  for (int q = 0; q < n; q++)
+    f[q * stride] = d[q];
+}
+
+// The potential field from a distance transform instead of a mask stamped around every occupied voxel: the result is the
+// same voxel for voxel. The mask version writes, into every voxel that is not unknown, the largest mask value of the occupied
+// voxels around it; a mask value depends only on the squared offset (std::sqrt of the integer sum, then the same formula), and
+// for a non-occupied voxel (offsets >= 1) it does not grow with the distance and its inclusion test is a distance limit, so the
+// largest one is that of the nearest occupied voxel: the value of the squared distance to it, which the transform gives exactly.
+// Cost: three passes over the grid (O(voxels)) instead of (occupied voxels x mask size) atomic updates.
+void CreatePotentialFieldParallel(::voxel_grid_util::VoxelGrid &vg,
+                                  double potential_dist, double pow_val) {
+  if (potential_dist <= 0)
+    return;
+  const Eigen::Vector3i dim = vg.GetDim();
+  const double vox_size = vg.GetVoxSize();
+  std::vector<int8_t> &data = vg.GetData();
+  const double h_max = 100.0; // ENV_BUILDER_OCC
+  const int rn = static_cast<int>(std::ceil(potential_dist / vox_size));
+  // the mask's value per squared offset (the expressions of CreatePotentialFieldMask); -1 = not in the mask
+  const int d2_max = 3 * rn * rn;
+  std::vector<int> val(d2_max + 1, -1);
+  for (int d2 = 0; d2 <= d2_max; d2++) {
+    double dist = std::sqrt(d2);
+    dist = std::abs(dist - 1);
+    if (dist * vox_size >= potential_dist)
+      continue;
+    double h = h_max * std::pow(1.0 - std::sqrt(d2) / (rn + 1), pow_val);
+    if (h > 1e-3)
+      val[d2] = static_cast<int8_t>(h);
+  }
+  // the shortcut holds when the values do not grow with the distance from 1 voxel on and stop at a limit; else the mask version
+  bool monotone = true;
+  for (int d2 = 2; d2 <= d2_max && monotone; d2++)
+    if (val[d2] > val[d2 - 1])
+      monotone = false;
+  if (!monotone) {
+    CreatePotentialFieldMask(vg, potential_dist, pow_val);
+    return;
+  }
+  const int nx = dim[0], ny = dim[1], nz = dim[2];
+  const size_t nxy = static_cast<size_t>(nx) * ny, n = nxy * nz;
+  std::vector<double> f(n);
+  bool any = false;
+  for (size_t i = 0; i < n; i++) {
+    const bool occ = data[i] == 100; // ENV_BUILDER_OCC
+    f[i] = occ ? 0.0 : EDT_FAR;
+    any = any || occ;
+  }
+  if (!any)
+    return;
+  const int nmax = std::max(nx, std::max(ny, nz));
+#pragma omp parallel
+  {
+    std::vector<int> v(nmax);
+    std::vector<double> z(nmax + 1), d(nmax);
+#pragma omp for schedule(static)
+    for (int kj = 0; kj < ny * nz; kj++) // along x
+      Edt1D(f.data() + static_cast<size_t>(kj) * nx, nx, 1, v.data(), z.data(), d.data());
+#pragma omp for schedule(static)
+    for (int ki = 0; ki < nx * nz; ki++) { // along y
+      const int k = ki / nx, i = ki % nx;
+      Edt1D(f.data() + k * nxy + i, ny, nx, v.data(), z.data(), d.data());
+    }
+#pragma omp for schedule(static)
+    for (int ji = 0; ji < static_cast<int>(nxy); ji++) // along z
+      Edt1D(f.data() + ji, nz, nxy, v.data(), z.data(), d.data());
+#pragma omp for schedule(static)
+    for (size_t i = 0; i < n; i++) {
+      if (data[i] == -1 || f[i] > d2_max)
+        continue;
+      const int m = val[static_cast<int>(f[i])];
+      if (m > data[i])
+        data[i] = static_cast<int8_t>(m);
     }
   }
 }
@@ -902,37 +1008,88 @@ void MapBuilder::EnvironmentVoxelGridCallback(
 void MapBuilder::RaycastAndClearVision(
     ::voxel_grid_util::VoxelGrid &vg_raycast_logic,
     const ::Eigen::Vector3d &start) {
-  ::Eigen::Vector3i dim = vg_raycast_logic.GetDim();
-
-  // Cast rays to border voxels - this marks cleared voxels as 0 in
-  // vg_raycast_logic
-  ::std::vector<int> k_vec = {0, dim(2) - 1};
-  for (int i = 0; i < dim(0); i++) {
-    for (int j = 0; j < dim(1); j++) {
-      for (int k : k_vec) {
-        ::Eigen::Vector3d end(i + 0.5, j + 0.5, k + 0.5);
-        ClearLineVision(vg_raycast_logic, start, end);
+  // The rays to the border voxels, as before (ClearLineVision), in parallel: a ray only turns unknown voxels (-1) free (0) and
+  // never touches a hit (100), so the result does not depend on the order of the rays and is the same as one ray after the
+  // other. The cameras' axes, positions and field-of-view limits are taken once per cloud instead of once per ray.
+  const ::Eigen::Vector3i dim = vg_raycast_logic.GetDim();
+  ::std::vector<::Eigen::Vector3d> ends;
+  ends.reserve(2 * (dim(0) * dim(1) + dim(0) * dim(2) + dim(1) * dim(2)));
+  for (int i = 0; i < dim(0); i++)
+    for (int j = 0; j < dim(1); j++)
+      for (int k : {0, dim(2) - 1})
+        ends.emplace_back(i + 0.5, j + 0.5, k + 0.5);
+  for (int i = 0; i < dim(0); i++)
+    for (int k = 0; k < dim(2); k++)
+      for (int j : {0, dim(1) - 1})
+        ends.emplace_back(i + 0.5, j + 0.5, k + 0.5);
+  for (int j = 0; j < dim(1); j++)
+    for (int k = 0; k < dim(2); k++)
+      for (int i : {0, dim(0) - 1})
+        ends.emplace_back(i + 0.5, j + 0.5, k + 0.5);
+  struct CamFov {
+    ::Eigen::Vector3d x, y, z, p;
+    double cos_v, cos_h;
+  };
+  ::std::vector<CamFov> cams;
+  for (size_t c = 0; c < cameras_in_local_grid_.size(); ++c) {
+    const ::Eigen::Matrix3d rot = cameras_in_local_grid_[c].rotation();
+    cams.push_back({rot.col(0), rot.col(1), rot.col(2),
+                    cameras_in_local_grid_[c].translation(),
+                    cos(cameras_[c].vfov_radians / 2.0),
+                    cos(cameras_[c].hfov_radians / 2.0)});
+  }
+  int8_t *data = vg_raycast_logic.GetData().data();
+  const int dx = dim(0), dy = dim(1), dz = dim(2);
+  bool too_long = false;
+#pragma omp parallel for schedule(dynamic, 32)
+  for (size_t e = 0; e < ends.size(); ++e) {
+    const ::Eigen::Vector3d &end = ends[e];
+    bool in_fov = false;
+    ::Eigen::Vector3d start_f = start;
+    for (const auto &c : cams) {
+      ::Eigen::Vector3d dir = end - c.p;
+      ::Eigen::Vector3d dir_zx = dir - dir.dot(c.y) * c.y;
+      dir_zx.normalize();
+      ::Eigen::Vector3d dir_zy = dir - dir.dot(c.x) * c.x;
+      dir_zy.normalize();
+      if (dir_zy.dot(c.z) > c.cos_v && dir_zx.dot(c.z) > c.cos_h) {
+        in_fov = true;
+        start_f = c.p;
+        break;
       }
     }
-  }
-  ::std::vector<int> j_vec = {0, dim(1) - 1};
-  for (int i = 0; i < dim(0); i++) {
-    for (int k = 0; k < dim(2); k++) {
-      for (int j : j_vec) {
-        ::Eigen::Vector3d end(i + 0.5, j + 0.5, k + 0.5);
-        ClearLineVision(vg_raycast_logic, start, end);
-      }
+    if (!in_fov)
+      continue;
+    ::Eigen::Vector3d collision_pt;
+    ::std::vector<::Eigen::Vector3d> visited_points;
+    bool line_clear;
+    try {
+      line_clear = ::path_finding_util::IsLineClear(
+          start_f, end, vg_raycast_logic, (start_f - end).norm(), collision_pt,
+          visited_points);
+    } catch (const ::std::out_of_range &) {
+#pragma omp atomic write
+      too_long = true;
+      continue;
+    }
+    ::Eigen::Vector3i collision_voxel(-1, -1, -1);
+    if (!line_clear) {
+      const ::Eigen::Vector3d last_point = (end - start_f) * 1e-7 + collision_pt;
+      collision_voxel = ::Eigen::Vector3i(std::floor(last_point[0]), std::floor(last_point[1]), std::floor(last_point[2]));
+    }
+    for (const auto &vp : visited_points) {
+      const ::Eigen::Vector3i pt(std::floor(vp(0)), std::floor(vp(1)), std::floor(vp(2)));
+      if (pt == collision_voxel)
+        continue;
+      if (pt[0] < 0 || pt[0] >= dx || pt[1] < 0 || pt[1] >= dy || pt[2] < 0 || pt[2] >= dz)
+        continue;
+      int8_t *v = data + pt[0] + pt[1] * dx + static_cast<size_t>(pt[2]) * dx * dy; // VoxelGrid::CoordToIdx
+      if (__atomic_load_n(v, __ATOMIC_RELAXED) != 100)
+        __atomic_store_n(v, static_cast<int8_t>(0), __ATOMIC_RELAXED);
     }
   }
-  ::std::vector<int> i_vec = {0, dim(0) - 1};
-  for (int j = 0; j < dim(1); j++) {
-    for (int k = 0; k < dim(2); k++) {
-      for (int i : i_vec) {
-        ::Eigen::Vector3d end(i + 0.5, j + 0.5, k + 0.5);
-        ClearLineVision(vg_raycast_logic, start, end);
-      }
-    }
-  }
+  if (too_long) // as one ray after the other: IsLineClear's exception for a ray of more than 1500 voxels goes on up
+    throw ::std::out_of_range("Too many raycast voxels");
 }
 
 // Sim Raycaster
