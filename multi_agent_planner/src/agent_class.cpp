@@ -615,6 +615,11 @@ bool Agent::GetPath(::std::vector<double> &start_arg,
   IterativeDMPlanner3D dmp(planner_verbose_);
   dmp.setSearchRadius(Vec3f(dmp_search_rad_, dmp_search_rad_, dmp_search_rad_));
   dmp.setCweight(1);
+  // A* instead of the library's default eps 0 (Dijkstra over the whole tube): the step cost is the step length (1) + the value of
+  // the voxel entered (>= 0), so the Euclidean distance in voxels is an admissible, consistent heuristic and the path has the same,
+  // optimal, cost (equal-cost paths may be chosen differently). Bench, 10-cm maps: same cost in 684 of 684 plans, the search's 90th
+  // percentile 36 -> 7 ms; 20-cm maps: 3.4 -> 0.7 ms.
+  dmp.setEps(1.0);
   dmp.setMap(map_util, start);
 
   // run dmp planner
