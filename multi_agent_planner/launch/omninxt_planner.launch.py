@@ -61,6 +61,10 @@ def launch_nodes(context, *args, **kwargs):
     n_it_decomp = 72 # 42 for 0.3 voxel size
     potential_dist_max = 1.2
     potential_speed_max = 2.0
+    # the map builder's free space: "projective" (the rays' rules computed by projection, mapping_util free_space.hpp; 98-98.5 % of
+    # the voxels in the same class as the rays in flight, 4 instead of 10 ms a cloud on 20-cm grids and 26 instead of 77 ms on
+    # 10-cm grids in the full stack) or "rays" (a ray from a camera to every border voxel, the maps before 11 Dec 2026)
+    free_space_method = 'projective'
     # the map builder's OpenMP threads (0: all 8 cores); with 2 the cloud's transform took 1.0 instead of 2.3 ms in the full stack
     # and the rays 9.9 instead of 7.5 ms, on 2 cores instead of 8 beside the real-time programs
     map_threads = 2
@@ -92,6 +96,7 @@ def launch_nodes(context, *args, **kwargs):
                 {'potential_dist': potential_dist},
                 {'potential_dist_max': potential_dist_max},
                 {'potential_speed_max': potential_speed_max},
+                {'free_space_method': free_space_method},
                 {'map_threads': map_threads},
                 {'free_grid': free_grid},
                 {'use_vision': use_vision},

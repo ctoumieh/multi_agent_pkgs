@@ -143,9 +143,11 @@ private:
   std::vector<depth_estimation_ros2::msg::CameraInfo> cameras_;
   std::vector<Eigen::Isometry3d> cameras_in_local_grid_;
 
-  // the map builder's OpenMP threads (map_threads, 0 = OpenMP's default) and the planner's grid by separable passes where NEON
-  // is there (grid_passes.hpp)
+  // the free space of a cloud (free_space_method: "rays" or "projective", free_space.hpp), the map builder's OpenMP threads
+  // (map_threads, 0 = OpenMP's default) and the planner's grid by separable passes where NEON is there (grid_passes.hpp)
+  bool free_space_projective_ = false;
   int map_threads_ = 0;
+  fs::FreeRaysProj free_proj_;
 #if defined(MAPPING_UTIL_GRID_PASSES)
   std::unique_ptr<grid::PostCtx> grid_post_;
   bool grid_passes_off_ = false;

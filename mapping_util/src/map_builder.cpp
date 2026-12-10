@@ -320,8 +320,13 @@ void MapBuilder::DeclareRosParameters() {
   declare_parameter("limited_fov", true);
   declare_parameter("use_vision", false);
   declare_parameter("save_stats", false); // Default to false
-  // the map builder's OpenMP threads (0 = OpenMP's default)
+  // the free space of a cloud: "rays" (a ray from a camera to every border voxel of the grid clears the voxels it crosses before one
+  // with points) or "projective" (the same rules computed by projection, free_space.hpp); the map builder's OpenMP threads (0 =
+  // OpenMP's default); the projective method's splat and sample radii (voxels)
+  declare_parameter("free_space_method", "rays");
   declare_parameter("map_threads", 0);
+  declare_parameter("projective_splat", 0.75);
+  declare_parameter("projective_sample_radius", 0.25);
   declare_parameter("swarm_frames", std::vector<std::string>());
   declare_parameter("filter_radius", 0.45);
   declare_parameter("drone_depth_min", 0.4);
@@ -359,14 +364,21 @@ void MapBuilder::InitializeRosParameters() {
   voxel_min_val_ = get_parameter("voxel_min_val").as_int();
   voxel_max_val_ = get_parameter("voxel_max_val").as_int();
   {
+    const std::string method = get_parameter("free_space_method").as_string();
+    if (method != "rays" && method != "projective")
+      RCLCPP_ERROR(get_logger(), "free_space_method \"%s\": neither \"rays\" nor \"projective\"; using \"rays\"", method.c_str());
+    free_space_projective_ = method == "projective";
     map_threads_ = get_parameter("map_threads").as_int();
     if (map_threads_ > 0) omp_set_num_threads(map_threads_);
+    free_proj_.splat = static_cast<float>(get_parameter("projective_splat").as_double());
+    free_proj_.vsr = static_cast<float>(get_parameter("projective_sample_radius").as_double());
 #if defined(MAPPING_UTIL_GRID_PASSES)
     const char *grid_steps = "separable passes";
 #else
     const char *grid_steps = "the builder's own steps";
 #endif
-    RCLCPP_INFO(get_logger(), "map builder: %d threads, the planner's grid by %s", omp_get_max_threads(), grid_steps);
+    RCLCPP_INFO(get_logger(), "free space: %s, %d threads, the planner's grid by %s", free_space_projective_ ? "projective" : "rays",
+                omp_get_max_threads(), grid_steps);
   }
   occupied_threshold_ = get_parameter("occupied_threshold").as_int();
   free_threshold_ = get_parameter("free_threshold").as_int();
@@ -685,6 +697,7 @@ void MapBuilder::PointCloudCallback(
   // ====================
   auto t_start_cam = std::chrono::high_resolution_clock::now();
   cameras_in_local_grid_.clear();
+  std::vector<fs::Cam> cams;
   for (const auto &camera_info : cameras_) {
     Eigen::Quaterniond qc(
         camera_info.pose.orientation.w, camera_info.pose.orientation.x,
@@ -698,6 +711,18 @@ void MapBuilder::PointCloudCallback(
     cp_final.translate(voxel_grid_curr_.GetCoordLocal(cp_world.translation()));
     cp_final.rotate(cp_world.rotation());
     cameras_in_local_grid_.push_back(cp_final);
+    fs::Cam cam;
+    const Eigen::Matrix3d rot = cp_final.rotation();
+    cam.p = cp_final.translation().cast<float>();
+    cam.x = rot.col(0).cast<float>();
+    cam.y = rot.col(1).cast<float>();
+    cam.z = rot.col(2).cast<float>();
+    cam.hh = static_cast<float>(camera_info.hfov_radians / 2.0);
+    cam.hv = static_cast<float>(camera_info.vfov_radians / 2.0);
+    const double ch = cos(camera_info.hfov_radians / 2.0), cv = cos(camera_info.vfov_radians / 2.0);
+    cam.ch2 = static_cast<float>(ch * ch);
+    cam.cv2 = static_cast<float>(cv * cv);
+    cams.push_back(cam);
   }
   auto t_end_cam = std::chrono::high_resolution_clock::now();
   camera_update_comp_time_.push_back(
@@ -705,9 +730,11 @@ void MapBuilder::PointCloudCallback(
           .count());
 
   // ==================== TIMED SECTION: Raycast ====================
-  // The free space: the rays turn -1 into 0 along their path, up to the first voxel with points (RaycastAndClearVision).
+  // The free space: the rays (RaycastAndClearVision) or the same rules by projection (free_space.hpp).
   auto t_start_ray = std::chrono::high_resolution_clock::now();
-  {
+  if (free_space_projective_) {
+    free_proj_.run(cams, stop.data(), dx, dy, dz);
+  } else {
     ::voxel_grid_util::VoxelGrid vg_raycast_logic(origin_curr, dim_curr, vox_size_curr, stop);
     RaycastAndClearVision(vg_raycast_logic,
                           voxel_grid_curr_.GetCoordLocal(pos_curr));
