@@ -426,8 +426,17 @@ void Agent::UpdatePath() {
           break;
       }
       traj_ref_curr = traj_tmp;
-      start = {traj_ref_curr.back()[0], traj_ref_curr.back()[1],
-               traj_ref_curr.back()[2]};
+      // the first point of the reference trajectory is itself in an occupied
+      // or unknown voxel: no free point to start from, so no path this
+      // iteration (back() of the empty vector was undefined behaviour: a
+      // garbage start, or a crash)
+      if (!traj_ref_curr.empty()) {
+        start = {traj_ref_curr.back()[0], traj_ref_curr.back()[1],
+                 traj_ref_curr.back()[2]};
+      } else {
+        RCLCPP_WARN(get_logger(), "first reference point not free: no start "
+                                  "for the path this iteration");
+      }
     } else if (!state_ini_.empty()) {
       // if the planner has not planned the first iteration yet
       start = {state_ini_[0], state_ini_[1], state_ini_[2]};
@@ -443,7 +452,8 @@ void Agent::UpdatePath() {
     ::std::vector<::std::vector<double>> path_out;
     bool valid_path;
     // plan using original method
-    valid_path = GetPath(start, goal_inter, vg_util, path_out);
+    // no start (see above, or none of the cases applied): no path
+    valid_path = !start.empty() && GetPath(start, goal_inter, vg_util, path_out);
     // plan using new method
     /* valid_path = GetPathNew(start, goal_inter, vg_util, path_out); */
 
