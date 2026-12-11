@@ -484,8 +484,9 @@ void MapBuilder::InitializeRosParameters() {
 #else
     const char *grid_steps = "the builder's own steps";
 #endif
-    RCLCPP_INFO(get_logger(), "free space: %s, %d threads, the planner's grid by %s", free_space_projective_ ? "projective" : "rays",
-                omp_get_max_threads(), grid_steps);
+    RCLCPP_INFO(get_logger(), "map builder: %.2f-m voxels, %d point(s) a voxel; free space by %s on %d threads, the rest on %d; the "
+                "planner's grid by %s", voxel_size_, min_points_per_voxel_, free_space_projective_ ? "projection" : "rays",
+                (!free_space_projective_ && rays_threads_ > 0) ? rays_threads_ : omp_get_max_threads(), omp_get_max_threads(), grid_steps);
   }
   occupied_threshold_ = get_parameter("occupied_threshold").as_int();
   free_threshold_ = get_parameter("free_threshold").as_int();
