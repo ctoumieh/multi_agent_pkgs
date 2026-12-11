@@ -11,6 +11,98 @@ inline void CountPoint(int8_t *c) {
   while (old < 127 && !__atomic_compare_exchange_n(c, &old, static_cast<int8_t>(old + 1), true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
   }
 }
+
+// One ray of RaycastAndClearVision without a list per ray. The walk is voxel_grid_util::Raycast's (Amanatides & Woo, the entry
+// point of each voxel), written with the same expressions so it computes the same doubles; the voxels it visits go into a fixed
+// buffer on the stack instead of a std::vector of points allocated for every ray, then RaycastAndClearVision's marking: each
+// visited point's voxel turns free (0) unless it holds points (100) or is the collision voxel. The same voxels as
+// IsLineClear + the visited points; false when the ray passes 1500 voxels (Raycast's limit; the caller throws as before).
+inline int RaySignum(int x) { return x == 0 ? 0 : x < 0 ? -1 : 1; }
+inline double RayMod(double value, double modulus) { return fmod(fmod(value, modulus) + modulus, modulus); }
+inline double RayIntbound(double s, double ds) {
+  if (ds < 0) return RayIntbound(-s, -ds);
+  s = RayMod(s, 1);
+  return (1 - s) / ds;
+}
+bool TraceRayClear(const ::Eigen::Vector3d &start, const ::Eigen::Vector3d &end, int8_t *data, int nx, int ny, int nz) {
+  constexpr int kMaxPoints = 1500;
+  int vis[kMaxPoints + 1][3];
+  int n = 0;
+  const auto push = [&](const ::Eigen::Vector3d &p) {
+    vis[n][0] = static_cast<int>(std::floor(p(0)));
+    vis[n][1] = static_cast<int>(std::floor(p(1)));
+    vis[n][2] = static_cast<int>(std::floor(p(2)));
+    n++;
+  };
+  const double max_dist = (start - end).norm(), max_dist_squared = max_dist * max_dist;
+  int x = (int)std::floor(start.x()), y = (int)std::floor(start.y()), z = (int)std::floor(start.z());
+  const int endX = (int)std::floor(end.x()), endY = (int)std::floor(end.y()), endZ = (int)std::floor(end.z());
+  const double dx = end.x() - start.x(), dy = end.y() - start.y(), dz = end.z() - start.z();
+  const ::Eigen::Vector3d dir(dx, dy, dz);
+  const int stepX = RaySignum(endX - x), stepY = RaySignum(endY - y), stepZ = RaySignum(endZ - z);
+  double tMaxX = RayIntbound(start.x(), dx), tMaxY = RayIntbound(start.y(), dy), tMaxZ = RayIntbound(start.z(), dz);
+  const double tDeltaX = ((double)stepX) / dx, tDeltaY = ((double)stepY) / dy, tDeltaZ = ((double)stepZ) / dz;
+  bool collision = false;
+  ::Eigen::Vector3d collision_pt(-1, -1, -1);
+  if (stepX == 0 && stepY == 0 && stepZ == 0) {
+    push(end);
+    push(start);
+  } else {
+    double tMax = 0;
+    while (true) {
+      const ::Eigen::Vector3d curr_point_real = start + std::min(1.0, tMax) * dir;
+      if (x >= 0 && x < nx && y >= 0 && y < ny && z >= 0 && z < nz) {
+        const int8_t val = __atomic_load_n(data + x + static_cast<size_t>(y) * nx + static_cast<size_t>(z) * nx * ny, __ATOMIC_RELAXED);
+        if (val == 100 && tMax <= 1) {  // ENV_BUILDER_OCC
+          collision = true;
+          collision_pt = curr_point_real;
+          push(curr_point_real);
+          break;
+        }
+        push(curr_point_real);
+        if ((::Eigen::Vector3d(x, y, z) - start).squaredNorm() > max_dist_squared) break;
+        if (n > kMaxPoints) return false;
+      }
+      if (tMax >= 1) break;
+      if (tMaxX < tMaxY && stepX != 0 || stepY == 0) {
+        if (tMaxX < tMaxZ && stepX != 0 || stepZ == 0) {
+          tMax = tMaxX;
+          x += stepX;
+          tMaxX += tDeltaX;
+        } else {
+          tMax = tMaxZ;
+          z += stepZ;
+          tMaxZ += tDeltaZ;
+        }
+      } else {
+        if (tMaxY < tMaxZ && stepY != 0 || stepZ == 0) {
+          tMax = tMaxY;
+          y += stepY;
+          tMaxY += tDeltaY;
+        } else {
+          tMax = tMaxZ;
+          z += stepZ;
+          tMaxZ += tDeltaZ;
+        }
+      }
+    }
+  }
+  int cv[3] = {-1, -1, -1};
+  if (collision) {
+    const ::Eigen::Vector3d last_point = (end - start) * 1e-7 + collision_pt;
+    cv[0] = static_cast<int>(std::floor(last_point[0]));
+    cv[1] = static_cast<int>(std::floor(last_point[1]));
+    cv[2] = static_cast<int>(std::floor(last_point[2]));
+  }
+  for (int i = 0; i < n; i++) {
+    const int *p = vis[i];
+    if (p[0] == cv[0] && p[1] == cv[1] && p[2] == cv[2]) continue;
+    if (p[0] < 0 || p[0] >= nx || p[1] < 0 || p[1] >= ny || p[2] < 0 || p[2] >= nz) continue;
+    int8_t *v = data + p[0] + p[1] * nx + static_cast<size_t>(p[2]) * nx * ny;  // VoxelGrid::CoordToIdx
+    if (__atomic_load_n(v, __ATOMIC_RELAXED) != 100) __atomic_store_n(v, static_cast<int8_t>(0), __ATOMIC_RELAXED);
+  }
+  return true;
+}
 }  // namespace
 
 namespace mapping_util {
@@ -1063,32 +1155,9 @@ void MapBuilder::RaycastAndClearVision(
     }
     if (!in_fov)
       continue;
-    ::Eigen::Vector3d collision_pt;
-    ::std::vector<::Eigen::Vector3d> visited_points;
-    bool line_clear;
-    try {
-      line_clear = ::path_finding_util::IsLineClear(
-          start_f, end, vg_raycast_logic, (start_f - end).norm(), collision_pt,
-          visited_points);
-    } catch (const ::std::out_of_range &) {
+    if (!TraceRayClear(start_f, end, data, dx, dy, dz)) {  // the walk and the marking without a list per ray (TraceRayClear)
 #pragma omp atomic write
       too_long = true;
-      continue;
-    }
-    ::Eigen::Vector3i collision_voxel(-1, -1, -1);
-    if (!line_clear) {
-      const ::Eigen::Vector3d last_point = (end - start_f) * 1e-7 + collision_pt;
-      collision_voxel = ::Eigen::Vector3i(std::floor(last_point[0]), std::floor(last_point[1]), std::floor(last_point[2]));
-    }
-    for (const auto &vp : visited_points) {
-      const ::Eigen::Vector3i pt(std::floor(vp(0)), std::floor(vp(1)), std::floor(vp(2)));
-      if (pt == collision_voxel)
-        continue;
-      if (pt[0] < 0 || pt[0] >= dx || pt[1] < 0 || pt[1] >= dy || pt[2] < 0 || pt[2] >= dz)
-        continue;
-      int8_t *v = data + pt[0] + pt[1] * dx + static_cast<size_t>(pt[2]) * dx * dy; // VoxelGrid::CoordToIdx
-      if (__atomic_load_n(v, __ATOMIC_RELAXED) != 100)
-        __atomic_store_n(v, static_cast<int8_t>(0), __ATOMIC_RELAXED);
     }
   }
   if (too_long) // as one ray after the other: IsLineClear's exception for a ray of more than 1500 voxels goes on up
