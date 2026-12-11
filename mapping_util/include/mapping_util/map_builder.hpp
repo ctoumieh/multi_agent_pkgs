@@ -149,6 +149,11 @@ private:
   int map_threads_ = 0;
   int rays_threads_ = 0;   // the rays' threads (rays_threads; 0 = map_threads)
   fs::FreeRaysProj free_proj_;
+  // the point cloud callback's work buffers, kept from cloud to cloud: the transformed cloud (3.3 MB on the F7 clouds), the point
+  // counters (all points, the other drones' points) and the rays' stop grid (a 10-cm grid each 400 KB); they were allocated and zeroed
+  // anew for every cloud
+  std::vector<float> cloud_buf_;
+  std::vector<int8_t> accum_buf_, drone_buf_, stop_buf_;
 #if defined(MAPPING_UTIL_GRID_PASSES)
   std::unique_ptr<grid::PostCtx> grid_post_;
   bool grid_passes_off_ = false;
