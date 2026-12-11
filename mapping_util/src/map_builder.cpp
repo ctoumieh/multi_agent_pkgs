@@ -12,96 +12,109 @@ inline void CountPoint(int8_t *c) {
   }
 }
 
-// One ray of RaycastAndClearVision without a list per ray. The walk is voxel_grid_util::Raycast's (Amanatides & Woo, the entry
-// point of each voxel), written with the same expressions so it computes the same doubles; the voxels it visits go into a fixed
-// buffer on the stack instead of a std::vector of points allocated for every ray, then RaycastAndClearVision's marking: each
-// visited point's voxel turns free (0) unless it holds points (100) or is the collision voxel. The same voxels as
-// IsLineClear + the visited points; false when the ray passes 1500 voxels (Raycast's limit; the caller throws as before).
+// One ray of RaycastAndClearVision. The walk is voxel_grid_util::Raycast's (Amanatides & Woo, the entry point of each voxel),
+// written with the same expressions so it computes the same doubles, and the marking is RaycastAndClearVision's (each visited
+// point's voxel turns free unless it holds points or is the collision voxel), with less work per step: the boundary offsets
+// RayMod(start, 1) / RayMod(-start, 1) come per camera (every ray of a camera starts at its centre); the axis to step is chosen
+// without branches (an axis that never steps has an infinite crossing time, which makes the same choices as Raycast's tests); the
+// voxel's linear index follows the walk by the stride of the axis stepped; the distance guard (a voxel corner farther than the
+// end) is evaluated only within sqrt(3) voxels of the end, where it can fire; the visited voxels are marked as the walk goes,
+// each set once, except the last 8, held back for the collision rule (a voxel 8 or more steps before the collision cannot be the
+// collision voxel: each step moves one voxel and a floored entry point is within one voxel of its own). The same voxels as
+// IsLineClear + the visited points; the caller makes sure no ray can pass Raycast's 1500 voxels.
 inline int RaySignum(int x) { return x == 0 ? 0 : x < 0 ? -1 : 1; }
 inline double RayMod(double value, double modulus) { return fmod(fmod(value, modulus) + modulus, modulus); }
-inline double RayIntbound(double s, double ds) {
-  if (ds < 0) return RayIntbound(-s, -ds);
-  s = RayMod(s, 1);
-  return (1 - s) / ds;
+struct RayCam {   // a camera for the rays: centre, axes and field limits (as RaycastAndClearVision's test), RayMod of its centre
+  ::Eigen::Vector3d x, y, z, p;
+  double cos_v, cos_h, cv2, ch2, mpos[3], mneg[3];
+};
+inline void RayMark(int8_t *data, long i) {   // -1 (no point, not yet free) -> 0; a voxel with points (100) is never touched
+  if (__atomic_load_n(data + i, __ATOMIC_RELAXED) == -1) __atomic_store_n(data + i, static_cast<int8_t>(0), __ATOMIC_RELAXED);
 }
-bool TraceRayClear(const ::Eigen::Vector3d &start, const ::Eigen::Vector3d &end, int8_t *data, int nx, int ny, int nz) {
-  constexpr int kMaxPoints = 1500;
-  int vis[kMaxPoints + 1][3];
-  int n = 0;
-  const auto push = [&](const ::Eigen::Vector3d &p) {
-    vis[n][0] = static_cast<int>(std::floor(p(0)));
-    vis[n][1] = static_cast<int>(std::floor(p(1)));
-    vis[n][2] = static_cast<int>(std::floor(p(2)));
-    n++;
-  };
+void TraceRayClear(const RayCam &cam, const ::Eigen::Vector3d &end, int8_t *data, int nx_, int ny_, int nz_) {
+  const ::Eigen::Vector3d &start = cam.p;
   const double max_dist = (start - end).norm(), max_dist_squared = max_dist * max_dist;
   int x = (int)std::floor(start.x()), y = (int)std::floor(start.y()), z = (int)std::floor(start.z());
   const int endX = (int)std::floor(end.x()), endY = (int)std::floor(end.y()), endZ = (int)std::floor(end.z());
   const double dx = end.x() - start.x(), dy = end.y() - start.y(), dz = end.z() - start.z();
   const ::Eigen::Vector3d dir(dx, dy, dz);
   const int stepX = RaySignum(endX - x), stepY = RaySignum(endY - y), stepZ = RaySignum(endZ - z);
-  double tMaxX = RayIntbound(start.x(), dx), tMaxY = RayIntbound(start.y(), dy), tMaxZ = RayIntbound(start.z(), dz);
+  // Raycast's intbound(s, ds): ds < 0 ? (1 - RayMod(-s, 1)) / -ds : (1 - RayMod(s, 1)) / ds
+  double tMaxX = dx < 0 ? (1 - cam.mneg[0]) / -dx : (1 - cam.mpos[0]) / dx;
+  double tMaxY = dy < 0 ? (1 - cam.mneg[1]) / -dy : (1 - cam.mpos[1]) / dy;
+  double tMaxZ = dz < 0 ? (1 - cam.mneg[2]) / -dz : (1 - cam.mpos[2]) / dz;
   const double tDeltaX = ((double)stepX) / dx, tDeltaY = ((double)stepY) / dy, tDeltaZ = ((double)stepZ) / dz;
+  const long nx = nx_, nxy = long(nx_) * ny_, sx = stepX, sy = long(stepY) * nx, sz = long(stepZ) * nxy;
+  long idx = x + long(y) * nx + long(z) * nxy;
+  const auto lin = [&](const ::Eigen::Vector3d &p) -> long {   // a point's voxel (floored), -1 outside the grid
+    const int fx = (int)std::floor(p(0)), fy = (int)std::floor(p(1)), fz = (int)std::floor(p(2));
+    return (fx >= 0 && fx < nx_ && fy >= 0 && fy < ny_ && fz >= 0 && fz < nz_) ? fx + long(fy) * nx + long(fz) * nxy : -1;
+  };
+  long held[8];
+  int n = 0;
+  const auto visit = [&](long li) {
+    long &r = held[n & 7];
+    if (n >= 8 && r >= 0) RayMark(data, r);
+    r = li;
+    n++;
+  };
   bool collision = false;
   ::Eigen::Vector3d collision_pt(-1, -1, -1);
   if (stepX == 0 && stepY == 0 && stepZ == 0) {
-    push(end);
-    push(start);
+    visit(lin(end));
+    visit(lin(start));
   } else {
+    const double t_guard = 1.0 - (1.7320508075688772 + 1e-6) / max_dist;   // below it no voxel corner is farther than the end
+    const double ix = stepX ? 0.0 : INFINITY, iy = stepY ? 0.0 : INFINITY, iz = stepZ ? 0.0 : INFINITY;
     double tMax = 0;
     while (true) {
       const ::Eigen::Vector3d curr_point_real = start + std::min(1.0, tMax) * dir;
-      if (x >= 0 && x < nx && y >= 0 && y < ny && z >= 0 && z < nz) {
-        const int8_t val = __atomic_load_n(data + x + static_cast<size_t>(y) * nx + static_cast<size_t>(z) * nx * ny, __ATOMIC_RELAXED);
-        if (val == 100 && tMax <= 1) {  // ENV_BUILDER_OCC
+      if (x >= 0 && x < nx_ && y >= 0 && y < ny_ && z >= 0 && z < nz_) {
+        if (__atomic_load_n(data + idx, __ATOMIC_RELAXED) == 100 && tMax <= 1) {  // ENV_BUILDER_OCC
           collision = true;
           collision_pt = curr_point_real;
-          push(curr_point_real);
+          visit(lin(curr_point_real));
           break;
         }
-        push(curr_point_real);
-        if ((::Eigen::Vector3d(x, y, z) - start).squaredNorm() > max_dist_squared) break;
-        if (n > kMaxPoints) return false;
+        visit(lin(curr_point_real));
+        if (tMax >= t_guard && (::Eigen::Vector3d(x, y, z) - start).squaredNorm() > max_dist_squared) break;
       }
       if (tMax >= 1) break;
-      if (tMaxX < tMaxY && stepX != 0 || stepY == 0) {
-        if (tMaxX < tMaxZ && stepX != 0 || stepZ == 0) {
-          tMax = tMaxX;
-          x += stepX;
-          tMaxX += tDeltaX;
-        } else {
-          tMax = tMaxZ;
-          z += stepZ;
-          tMaxZ += tDeltaZ;
-        }
-      } else {
-        if (tMaxY < tMaxZ && stepY != 0 || stepZ == 0) {
-          tMax = tMaxY;
-          y += stepY;
-          tMaxY += tDeltaY;
-        } else {
-          tMax = tMaxZ;
-          z += stepZ;
-          tMaxZ += tDeltaZ;
-        }
-      }
+      const double tx = tMaxX + ix, ty = tMaxY + iy, tz = tMaxZ + iz;
+      const bool cx = tx < ty && tx < tz, cy = !(tx < ty) && ty < tz, cz = !(cx || cy);
+      tMax = cx ? tMaxX : cy ? tMaxY : tMaxZ;
+      x += cx ? stepX : 0;
+      y += cy ? stepY : 0;
+      z += cz ? stepZ : 0;
+      idx += cx ? sx : cy ? sy : sz;
+      tMaxX = cx ? tMaxX + tDeltaX : tMaxX;
+      tMaxY = cy ? tMaxY + tDeltaY : tMaxY;
+      tMaxZ = cz ? tMaxZ + tDeltaZ : tMaxZ;
     }
   }
-  int cv[3] = {-1, -1, -1};
-  if (collision) {
-    const ::Eigen::Vector3d last_point = (end - start) * 1e-7 + collision_pt;
-    cv[0] = static_cast<int>(std::floor(last_point[0]));
-    cv[1] = static_cast<int>(std::floor(last_point[1]));
-    cv[2] = static_cast<int>(std::floor(last_point[2]));
+  const long cv = collision ? lin((end - start) * 1e-7 + collision_pt) : -2;   // the collision voxel, never marked
+  for (int k = std::max(0, n - 8); k < n; k++) {
+    const long r = held[k & 7];
+    if (r >= 0 && r != cv) RayMark(data, r);
   }
-  for (int i = 0; i < n; i++) {
-    const int *p = vis[i];
-    if (p[0] == cv[0] && p[1] == cv[1] && p[2] == cv[2]) continue;
-    if (p[0] < 0 || p[0] >= nx || p[1] < 0 || p[1] >= ny || p[2] < 0 || p[2] >= nz) continue;
-    int8_t *v = data + p[0] + p[1] * nx + static_cast<size_t>(p[2]) * nx * ny;  // VoxelGrid::CoordToIdx
-    if (__atomic_load_n(v, __ATOMIC_RELAXED) != 100) __atomic_store_n(v, static_cast<int8_t>(0), __ATOMIC_RELAXED);
+}
+// The first camera whose field holds a ray's end, as RaycastAndClearVision's test (dir_zy.z > cos_v && dir_zx.z > cos_h, the two
+// projections normalized): decided first without roots or divisions, with a margin of 1e-9 (relative) on either side, far above
+// the rounding of either computation; near a field's edge the test itself decides.
+inline int RayFirstCamera(const std::vector<RayCam> &cams, const ::Eigen::Vector3d &end) {
+  for (size_t k = 0; k < cams.size(); k++) {
+    const RayCam &c = cams[k];
+    const ::Eigen::Vector3d dir = end - c.p;
+    const ::Eigen::Vector3d ux = dir - dir.dot(c.y) * c.y, uy = dir - dir.dot(c.x) * c.x;
+    const double sh = ux.dot(c.z), nh = ux.squaredNorm(), sv = uy.dot(c.z), nv = uy.squaredNorm();
+    if (sh > 0 && sh * sh > c.ch2 * nh * (1 + 1e-9) && sv > 0 && sv * sv > c.cv2 * nv * (1 + 1e-9)) return int(k);
+    if (sh < 0 || sh * sh < c.ch2 * nh * (1 - 1e-9) || sv < 0 || sv * sv < c.cv2 * nv * (1 - 1e-9)) continue;
+    ::Eigen::Vector3d dir_zx = ux, dir_zy = uy;   // near an edge: RaycastAndClearVision's test
+    dir_zx.normalize();
+    dir_zy.normalize();
+    if (dir_zy.dot(c.z) > c.cos_v && dir_zx.dot(c.z) > c.cos_h) return int(k);
   }
-  return true;
+  return -1;
 }
 }  // namespace
 
@@ -417,6 +430,7 @@ void MapBuilder::DeclareRosParameters() {
   // OpenMP's default); the projective method's splat and sample radii (voxels)
   declare_parameter("free_space_method", "rays");
   declare_parameter("map_threads", 0);
+  declare_parameter("rays_threads", 0);   // the rays' OpenMP threads (0 = map_threads): their one loop gains from more threads
   declare_parameter("projective_splat", 0.75);
   declare_parameter("projective_sample_radius", 0.25);
   declare_parameter("swarm_frames", std::vector<std::string>());
@@ -462,6 +476,7 @@ void MapBuilder::InitializeRosParameters() {
     free_space_projective_ = method == "projective";
     map_threads_ = get_parameter("map_threads").as_int();
     if (map_threads_ > 0) omp_set_num_threads(map_threads_);
+    rays_threads_ = get_parameter("rays_threads").as_int();
     free_proj_.splat = static_cast<float>(get_parameter("projective_splat").as_double());
     free_proj_.vsr = static_cast<float>(get_parameter("projective_sample_radius").as_double());
 #if defined(MAPPING_UTIL_GRID_PASSES)
@@ -609,8 +624,6 @@ void MapBuilder::PointCloudCallback(
   Eigen::Vector3i dim_curr = voxel_grid_curr_.GetDim();
   double vox_size_curr = voxel_grid_curr_.GetVoxSize();
 
-  ::voxel_grid_util::VoxelGrid vg_obstacles(origin_curr, dim_curr,
-                                            vox_size_curr, false);
   ::voxel_grid_util::VoxelGrid vg_accum(origin_curr, dim_curr, vox_size_curr,
                                         true);
   ::voxel_grid_util::VoxelGrid vg_drone(origin_curr, dim_curr, vox_size_curr,
@@ -827,10 +840,7 @@ void MapBuilder::PointCloudCallback(
   if (free_space_projective_) {
     free_proj_.run(cams, stop.data(), dx, dy, dz);
   } else {
-    ::voxel_grid_util::VoxelGrid vg_raycast_logic(origin_curr, dim_curr, vox_size_curr, stop);
-    RaycastAndClearVision(vg_raycast_logic,
-                          voxel_grid_curr_.GetCoordLocal(pos_curr));
-    stop.swap(vg_raycast_logic.GetData());
+    RaycastAndClearVision(stop.data(), dim_curr, voxel_grid_curr_.GetCoordLocal(pos_curr));
   }
   auto t_end_ray = std::chrono::high_resolution_clock::now();
   raycast_comp_time_.push_back(
@@ -1100,68 +1110,55 @@ void MapBuilder::EnvironmentVoxelGridCallback(
 // Vision Raycaster - marks cleared voxels as 0 in vg_raycast_logic
 // Note: This function no longer updates voxel_grid_curr_; that logic is moved
 // to PointCloudCallback
-void MapBuilder::RaycastAndClearVision(
-    ::voxel_grid_util::VoxelGrid &vg_raycast_logic,
-    const ::Eigen::Vector3d &start) {
-  // The rays to the border voxels, as before (ClearLineVision), in parallel: a ray only turns unknown voxels (-1) free (0) and
-  // never touches a hit (100), so the result does not depend on the order of the rays and is the same as one ray after the
-  // other. The cameras' axes, positions and field-of-view limits are taken once per cloud instead of once per ray.
-  const ::Eigen::Vector3i dim = vg_raycast_logic.GetDim();
+void MapBuilder::RaycastAndClearVision(int8_t *data, const ::Eigen::Vector3i &dim, const ::Eigen::Vector3d &start) {
+  // The rays to the border voxels (each from the first camera whose field holds its end, TraceRayClear), in parallel on
+  // rays_threads threads: a ray only turns unknown voxels (-1) free (0) and never touches a voxel with points (100), so the result
+  // does not depend on the order of the rays and is the same as one ray after the other. `start` is not used: every ray starts at
+  // its camera's centre.
+  (void)start;
+  const int dx = dim(0), dy = dim(1), dz = dim(2);
   ::std::vector<::Eigen::Vector3d> ends;
-  ends.reserve(2 * (dim(0) * dim(1) + dim(0) * dim(2) + dim(1) * dim(2)));
-  for (int i = 0; i < dim(0); i++)
-    for (int j = 0; j < dim(1); j++)
-      for (int k : {0, dim(2) - 1})
+  ends.reserve(2 * (dx * dy + dx * dz + dy * dz));
+  for (int i = 0; i < dx; i++)
+    for (int j = 0; j < dy; j++)
+      for (int k : {0, dz - 1})
         ends.emplace_back(i + 0.5, j + 0.5, k + 0.5);
-  for (int i = 0; i < dim(0); i++)
-    for (int k = 0; k < dim(2); k++)
-      for (int j : {0, dim(1) - 1})
+  for (int i = 0; i < dx; i++)
+    for (int k = 0; k < dz; k++)
+      for (int j : {0, dy - 1})
         ends.emplace_back(i + 0.5, j + 0.5, k + 0.5);
-  for (int j = 0; j < dim(1); j++)
-    for (int k = 0; k < dim(2); k++)
-      for (int i : {0, dim(0) - 1})
+  for (int j = 0; j < dy; j++)
+    for (int k = 0; k < dz; k++)
+      for (int i : {0, dx - 1})
         ends.emplace_back(i + 0.5, j + 0.5, k + 0.5);
-  struct CamFov {
-    ::Eigen::Vector3d x, y, z, p;
-    double cos_v, cos_h;
-  };
-  ::std::vector<CamFov> cams;
+  ::std::vector<RayCam> cams;
   for (size_t c = 0; c < cameras_in_local_grid_.size(); ++c) {
     const ::Eigen::Matrix3d rot = cameras_in_local_grid_[c].rotation();
-    cams.push_back({rot.col(0), rot.col(1), rot.col(2),
-                    cameras_in_local_grid_[c].translation(),
-                    cos(cameras_[c].vfov_radians / 2.0),
-                    cos(cameras_[c].hfov_radians / 2.0)});
-  }
-  int8_t *data = vg_raycast_logic.GetData().data();
-  const int dx = dim(0), dy = dim(1), dz = dim(2);
-  bool too_long = false;
-#pragma omp parallel for schedule(dynamic, 32)
-  for (size_t e = 0; e < ends.size(); ++e) {
-    const ::Eigen::Vector3d &end = ends[e];
-    bool in_fov = false;
-    ::Eigen::Vector3d start_f = start;
-    for (const auto &c : cams) {
-      ::Eigen::Vector3d dir = end - c.p;
-      ::Eigen::Vector3d dir_zx = dir - dir.dot(c.y) * c.y;
-      dir_zx.normalize();
-      ::Eigen::Vector3d dir_zy = dir - dir.dot(c.x) * c.x;
-      dir_zy.normalize();
-      if (dir_zy.dot(c.z) > c.cos_v && dir_zx.dot(c.z) > c.cos_h) {
-        in_fov = true;
-        start_f = c.p;
-        break;
-      }
+    RayCam rc;
+    rc.x = rot.col(0);
+    rc.y = rot.col(1);
+    rc.z = rot.col(2);
+    rc.p = cameras_in_local_grid_[c].translation();
+    rc.cos_v = cos(cameras_[c].vfov_radians / 2.0);
+    rc.cos_h = cos(cameras_[c].hfov_radians / 2.0);
+    rc.cv2 = rc.cos_v * rc.cos_v;
+    rc.ch2 = rc.cos_h * rc.cos_h;
+    for (int a = 0; a < 3; a++) {
+      rc.mpos[a] = RayMod(rc.p(a), 1);
+      rc.mneg[a] = RayMod(-rc.p(a), 1);
     }
-    if (!in_fov)
-      continue;
-    if (!TraceRayClear(start_f, end, data, dx, dy, dz)) {  // the walk and the marking without a list per ray (TraceRayClear)
-#pragma omp atomic write
-      too_long = true;
-    }
+    cams.push_back(rc);
   }
-  if (too_long) // as one ray after the other: IsLineClear's exception for a ray of more than 1500 voxels goes on up
+  // Raycast throws past 1500 voxels on a ray; no ray here can have that many (the steps are at most dx + dy + dz).
+  if (dx + dy + dz + 8 > 1500)
     throw ::std::out_of_range("Too many raycast voxels");
+  const int threads = rays_threads_ > 0 ? rays_threads_ : omp_get_max_threads();
+#pragma omp parallel for schedule(dynamic, 32) num_threads(threads)
+  for (size_t e = 0; e < ends.size(); ++e) {
+    const int k = RayFirstCamera(cams, ends[e]);
+    if (k >= 0)
+      TraceRayClear(cams[k], ends[e], data, dx, dy, dz);
+  }
 }
 
 // Sim Raycaster
