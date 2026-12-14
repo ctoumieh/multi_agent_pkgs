@@ -1750,15 +1750,18 @@ void Agent::GenerateSafeCorridor() {
     // check if current point is not a previous seed
     Vec3i seed = voxel_of(seed_pt);
 
+    // the seeds compared as voxels (centres within half a voxel): those of the kept polyhedra were computed from an earlier
+    // map origin, so equal doubles missed the same voxel and a kept polyhedron was grown again, a copy taking a place in
+    // the corridor
     bool is_previous_seed = false;
     for (int i = 0; i < int(poly_seeds_new.size()); i++) {
       Vec3f seed_world;
       seed_world[0] = seed[0] * voxel_size + voxel_size / 2 + origin[0];
       seed_world[1] = seed[1] * voxel_size + voxel_size / 2 + origin[1];
       seed_world[2] = seed[2] * voxel_size + voxel_size / 2 + origin[2];
-      if (seed_world(0) == poly_seeds_new[i][0] &&
-          seed_world(1) == poly_seeds_new[i][1] &&
-          seed_world(2) == poly_seeds_new[i][2]) {
+      if (::std::fabs(seed_world(0) - poly_seeds_new[i][0]) < voxel_size / 2 &&
+          ::std::fabs(seed_world(1) - poly_seeds_new[i][1]) < voxel_size / 2 &&
+          ::std::fabs(seed_world(2) - poly_seeds_new[i][2]) < voxel_size / 2) {
         is_previous_seed = true;
         break;
       }
