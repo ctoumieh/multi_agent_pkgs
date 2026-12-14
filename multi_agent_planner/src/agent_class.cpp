@@ -1689,7 +1689,20 @@ void Agent::GenerateSafeCorridor() {
   double voxel_size = vg_util.GetVoxSize();
   ::Eigen::Vector3d origin = vg_util.GetOrigin();
   ::Eigen::Vector3i dim = vg_util.GetDim();
+  const ::std::vector<int8_t> &grid = vg_util.GetData();
+  auto voxel_of = [&](const ::Eigen::Vector3d &p) {
+    return Vec3i(int((p[0] - origin[0]) / voxel_size), int((p[1] - origin[1]) / voxel_size),
+                 int((p[2] - origin[2]) / voxel_size));
+  };
+  // a voxel the corridor counts as occupied (unknown ones are, and outside the grid)
+  auto occupied = [&](const Vec3i &v) {
+    return v[0] < 0 || v[1] < 0 || v[2] < 0 || v[0] >= dim[0] || v[1] >= dim[1] || v[2] >= dim[2] ||
+           grid[size_t(v[0]) + size_t(v[1]) * dim[0] + size_t(v[2]) * dim[0] * dim[1]] >= CVX_DCMP_OCC;
+  };
+  // whether the path walked so far went through a voxel free for the corridor
+  bool reached_free = false;
   while (n_poly < poly_hor_) {
+    reached_free = reached_free || !occupied(voxel_of(curr_pt));
     ::Eigen::Vector3d next_pt(path_curr[path_idx][0], path_curr[path_idx][1],
                               path_curr[path_idx][2]);
     ::Eigen::Vector3d diff = (next_pt - curr_pt);
@@ -1735,9 +1748,7 @@ void Agent::GenerateSafeCorridor() {
     }
 
     // check if current point is not a previous seed
-    Vec3i seed(int((seed_pt[0] - origin[0]) / voxel_size),
-               int((seed_pt[1] - origin[1]) / voxel_size),
-               int((seed_pt[2] - origin[2]) / voxel_size));
+    Vec3i seed = voxel_of(seed_pt);
 
     bool is_previous_seed = false;
     for (int i = 0; i < int(poly_seeds_new.size()); i++) {
@@ -1757,6 +1768,13 @@ void Agent::GenerateSafeCorridor() {
     // the next sampled point on the path
     if (is_previous_seed) {
       continue;
+    }
+
+    // seeds only in free voxels: the corridor ends where the walk enters a voxel it counts as occupied (a polyhedron grown
+    // from one holds it; the path search crosses unknown voxels, and the line from the agent to the path's first point is
+    // not searched at all), except on the way out of such voxels from the agent's position
+    if (reached_free && occupied(seed)) {
+      break;
     }
 
     /* generate polyhedron */
