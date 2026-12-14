@@ -825,19 +825,22 @@ Polyhedron3D GetPolyOcta3DNew(Vec3i seed, std::vector<data_type> &data,
                             borders_2d_real[j].front().dot(increments_2d[j]));
             if (corner.slope == 0) {
               if (dist_max > 0) {
+                // the sloped face's point: the edge of the front cell between the previous layer and the adjacent face,
+                // as in GetPolyOcta3D (half a voxel more in x, y and z moved the face by half a voxel times the sum of its
+                // unit normal's components: out into occupied voxels or in over free ones)
                 corner.position =
                     Vec3f(borders_2d_real[j].front()(0) * res_arg -
                               increments_i(0) * res_arg / 2 +
                               increments[adj_faces[idx](j)](0) * res_arg / 2 +
-                              res_arg / 2 + res_arg / 2,
+                              res_arg / 2,
                           borders_2d_real[j].front()(1) * res_arg -
                               increments_i(1) * res_arg / 2 +
                               increments[adj_faces[idx](j)](1) * res_arg / 2 +
-                              res_arg / 2 + res_arg / 2,
+                              res_arg / 2,
                           borders_2d_real[j].front()(2) * res_arg -
                               increments_i(2) * res_arg / 2 +
                               increments[adj_faces[idx](j)](2) * res_arg / 2 +
-                              res_arg / 2 + res_arg / 2);
+                              res_arg / 2);
                 corner.slope = dist_max;
                 corner.steps = dist_max;
                 if (dist_max > 1) {
@@ -859,6 +862,9 @@ Polyhedron3D GetPolyOcta3DNew(Vec3i seed, std::vector<data_type> &data,
             } else if (corner.fixed == true) {
               if (corner.direction == idx || corner.direction == -1) {
                 if (dist_max > corner.slope) {
+                  // the layer shrinks faster than the face's slope: the growth ends on this side, as in GetPolyOcta3D
+                  // (accepted, the face held the occupied cells beyond the narrower layer)
+                  valid_border = false;
                   break;
                 }
               } else {
