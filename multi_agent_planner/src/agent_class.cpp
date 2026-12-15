@@ -1686,6 +1686,25 @@ void Agent::GenerateSafeCorridor() {
   ::Eigen::Vector3d curr_pt(path_curr[0][0], path_curr[0][1], path_curr[0][2]);
   // set the unknown voxels to occupied before generating the Safe Corridor
   vg_util.OccupyUnknown();
+  // and the window's border, corridor_border_ (the map's inflation) wide: an obstacle just beyond the window is not in the
+  // map, so nothing kept the corridor that far from it (13 Dec 2026, three simulated agents: one climbing at 2 m/s got a map
+  // whose window ended just under the ceiling, a polyhedron reached the ceiling and the agent came within 0.24 m of it; in
+  // 50 single-agent flights 5 % of the steps had a polyhedron closer than 0.2 m to an obstacle beyond its window)
+  {
+    ::std::vector<int8_t> &data = vg_util.GetData();
+    const ::Eigen::Vector3i dm = vg_util.GetDim();
+    const int w = int(::std::ceil(corridor_border_ / vg_util.GetVoxSize() - 1e-9));
+    for (int z = 0; z < dm[2]; z++) {
+      for (int y = 0; y < dm[1]; y++) {
+        const bool edge_yz = z < w || z >= dm[2] - w || y < w || y >= dm[1] - w;
+        for (int x = 0; x < dm[0]; x++) {
+          if (edge_yz || x < w || x >= dm[0] - w) {
+            data[size_t(x) + size_t(y) * dm[0] + size_t(z) * dm[0] * dm[1]] = ENV_BUILDER_OCC;
+          }
+        }
+      }
+    }
+  }
   double voxel_size = vg_util.GetVoxSize();
   ::Eigen::Vector3d origin = vg_util.GetOrigin();
   ::Eigen::Vector3i dim = vg_util.GetDim();
@@ -2731,6 +2750,7 @@ void Agent::DeclareRosParameters() {
   declare_parameter("r_alpha_pos", 1000.0);
   declare_parameter("r_alpha_vel", 1000.0);
   declare_parameter("sim_noise_std", 0.0);
+  declare_parameter("corridor_border", 0.4);
 }
 
 void Agent::InitializeRosParameters() {
@@ -2799,6 +2819,7 @@ void Agent::InitializeRosParameters() {
   r_alpha_pos_ = get_parameter("r_alpha_pos").as_double();
   r_alpha_vel_ = get_parameter("r_alpha_vel").as_double();
   sim_noise_std_ = get_parameter("sim_noise_std").as_double();
+  corridor_border_ = get_parameter("corridor_border").as_double();
 }
 
 void Agent::VoxelGridResponseCallback(

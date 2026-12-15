@@ -449,6 +449,9 @@ private:
   // simulated tracking uncertainty std dev (meters) for testing alpha in
   // simulation
   double sim_noise_std_;
+  // the width (m) of the map window's border the corridor keeps out of: the map's inflation (inflation_dist of the map
+  // builder), as obstacles beyond the window are not in the map and their inflation does not reach into it
+  double corridor_border_;
   // random number generator for simulated tracking noise
   std::mt19937 rng_;
 
