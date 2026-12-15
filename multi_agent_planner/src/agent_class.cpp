@@ -1,4 +1,5 @@
 #include "agent_class.hpp"
+#include "poly_overlap.hpp"
 
 namespace multi_agent_planner {
 Agent::Agent()
@@ -1722,6 +1723,16 @@ void Agent::GenerateSafeCorridor() {
   auto holds = [](const LinearConstraint3D &c, const ::Eigen::Vector3d &p) {
     return ((c.A_ * p - c.b_).array() <= 1e-6).all();
   };
+  // the overlapping space of a polyhedron with the corridor so far: the radius of the largest ball it shares with one of the
+  // polyhedra (none: 0.1 mm or less, touching on a face or an edge at best)
+  auto overlap = [&](const LinearConstraint3D &c, const ::Eigen::Vector3d &hint) {
+    double r = -::std::numeric_limits<double>::infinity();
+    for (const LinearConstraint3D &p : poly_const_vec_new) {
+      r = ::std::max(r, ::poly_overlap::MaxInscribedBall({{&p.A_, &p.b_}, {&c.A_, &c.b_}}, hint, 1.0));
+    }
+    return r;
+  };
+  const double kNoOverlap = 1e-4;
   // the agent's position starts the MPC's first segment, so the corridor must hold it: when no kept polyhedron does, the
   // first new polyhedron is grown from the agent's voxel (the walk would start 1 cm ahead), keeping that whole voxel (the
   // decomposition's sloped planes cut a third of the seed voxels; in 50 simulated flights the agent was once outside its
@@ -1888,6 +1899,16 @@ void Agent::GenerateSafeCorridor() {
 
     // increment the number of polyhedra
     n_poly = n_poly + 1;
+
+    // the MPC passes from one polyhedron to the next only through their intersection (every segment of its trajectory lies
+    // in one polyhedron): a polyhedron without overlapping space with the corridor so far (0.1 mm or less: touching on a
+    // face or an edge at best) ends the corridor before it, except for the agent's own (11-12 Dec 2026, simulated cluttered
+    // rooms: 0.6 % of the new polyhedra; 15 Dec 2026, a one-voxel staircase turn: the MPC crossed into such a polyhedron
+    // exactly on the edge it shared with the corridor)
+    if (!grow_agent && !poly_const_vec_new.empty() && overlap(cons_new, seed_pt) <= kNoOverlap) {
+      poly_seeds_new.pop_back();
+      break;
+    }
 
     poly_vec_new.push_back(poly_new);
     poly_const_vec_new.push_back(cons_new);
