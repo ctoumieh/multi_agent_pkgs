@@ -1653,9 +1653,65 @@ void Agent::GenerateSafeCorridor() {
   // optimization or the trajectory is not fully contained in the last
   // polyhedron
   if (poly_const_vec_.size() > 0 && poly_vec_new.size() == 0) {
+    const int n_prev = int(poly_const_vec_.size());
+    ::std::vector<char> keep(n_prev, 0);
+    int n_used = 0;
+    for (int i = 0; i < n_prev && i < int(poly_used_idx_.size()); i++) {
+      keep[i] = poly_used_idx_[i];
+      n_used += keep[i];
+    }
+    // the MPC also goes from one polyhedron to another through a common face, past the polyhedron that joined them with
+    // overlapping space, which was then dropped and the corridor broken (12 Dec 2026, simulated cluttered rooms: 0.1 % of
+    // the planning steps): when the used polyhedra share no overlapping space with each other, the fewest of the corridor's
+    // other polyhedra that join them are kept too
+    if (n_used > 1 && n_prev <= 16) {
+      ::std::vector<unsigned> adj(n_prev, 0);
+      for (int i = 0; i < n_prev; i++) {
+        for (int j = i + 1; j < n_prev; j++) {
+          const ::Eigen::Vector3d hint(poly_seeds_[i][0], poly_seeds_[i][1], poly_seeds_[i][2]);
+          if (::poly_overlap::MaxInscribedBall({{&poly_const_vec_[i].A_, &poly_const_vec_[i].b_},
+                                                {&poly_const_vec_[j].A_, &poly_const_vec_[j].b_}},
+                                               hint, 1.0) > 1e-4) {
+            adj[i] |= 1u << j;
+            adj[j] |= 1u << i;
+          }
+        }
+      }
+      auto connected = [&](unsigned m) {
+        unsigned seen = m & (~m + 1), frontier = seen;
+        while (frontier) {
+          unsigned next = 0;
+          for (int i = 0; i < n_prev; i++) {
+            if (frontier >> i & 1) {
+              next |= adj[i] & m;
+            }
+          }
+          frontier = next & ~seen;
+          seen |= next;
+        }
+        return seen == m;
+      };
+      unsigned used = 0;
+      for (int i = 0; i < n_prev; i++) {
+        used |= unsigned(keep[i] != 0) << i;
+      }
+      if (!connected(used)) {
+        unsigned best = used;
+        int best_n = 99;
+        for (unsigned m = 0; m < (1u << n_prev); m++) {
+          if ((m & used) == used && __builtin_popcount(m) < best_n && connected(m)) {
+            best = m;
+            best_n = __builtin_popcount(m);
+          }
+        }
+        for (int i = 0; i < n_prev; i++) {
+          keep[i] = keep[i] || (best >> i & 1);
+        }
+      }
+    }
     // insert poly and seed
-    for (int i = 0; i < int(poly_used_idx_.size()); i++) {
-      if (poly_used_idx_[i]) {
+    for (int i = 0; i < n_prev; i++) {
+      if (keep[i]) {
         poly_vec_new.push_back(poly_vec_[i]);
         poly_const_vec_new.push_back(poly_const_vec_[i]);
         poly_seeds_new.push_back(poly_seeds_[i]);
