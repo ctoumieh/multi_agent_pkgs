@@ -1332,11 +1332,19 @@ void Agent::SolveOptimizationProblem() {
 
   // if optimization failed, use the last generated trajectory to update the
   // current trajectory as well as the current control; the polyhedra that are
-  // used are kept the same as the previous iteration
+  // used are the ones this corridor kept, which hold that trajectory
   if (optimization_failed_) {
     int64_t stamp_ms = now().nanoseconds() / 1e6;
     ::std::cout << "id: " << id_ << " stamp optimization fail : " << stamp_ms
                 << ::std::endl;
+    // (the list was cleared before the solution was read, and with no solution the read threw and left it empty: the next
+    // corridor kept nothing; 13 Dec 2026, 50 simulated flights with a failed solve forced every 50th: the next solve failed
+    // after 8.9 % of them and the trajectory flown on left the corridor by up to 1.9 m; with the polyhedra kept, none and
+    // 2 um at most, the solver's tolerance)
+    poly_used_idx_.assign(poly_hor_, false);
+    for (int j = 0; j < ::std::min(poly_n_kept_, poly_hor_); j++) {
+      poly_used_idx_[j] = true;
+    }
     if (!traj_curr.empty() && !control_curr.empty()) {
       // Remove the first element
       traj_curr.erase(traj_curr.begin());
@@ -1430,6 +1438,17 @@ void Agent::UpdateCurrentTrajectory() {
     }
     traj_prev_ = traj_curr_;
     planning_start_time_hist_.back() += start_idx * dt_ * step_plan_;
+    // the trajectory this step computed is dropped and the one before flown on: it lies in the polyhedra this step's corridor
+    // kept (its first poly_n_kept_), which stay in use with those of the dropped trajectory, so the next corridor keeps both
+    // (until 13 Dec 2026 only the latter: in 50 simulated flights with a step over time forced every 17th, 51 solves within 5
+    // steps after one failed, none with both; with only the former, the next step grew the same polyhedra again and ran over
+    // time again)
+    if (!skip_planning_) {
+      poly_used_idx_.resize(poly_hor_, false);
+      for (int j = 0; j < ::std::min(poly_n_kept_, poly_hor_); j++) {
+        poly_used_idx_[j] = true;
+      }
+    }
   }
 }
 
@@ -1735,6 +1754,7 @@ void Agent::GenerateSafeCorridor() {
   // then find segment outside the polyhedra in our poly_const_vec_new by
   // walking on the path starting from the current position
   int n_poly = poly_const_vec_new.size();
+  poly_n_kept_ = n_poly;
   // generate new poly
   // start by sampling the path until we reach a point that is outside the
   // polyhedra that already exist and that is different that the seeds of
@@ -1807,6 +1827,7 @@ void Agent::GenerateSafeCorridor() {
     poly_const_vec_new.pop_back();
     poly_seeds_new.pop_back();
     n_poly--;
+    poly_n_kept_ = n_poly;
   }
   // a polyhedron grown from a voxel (keep: holding that whole voxel)
   auto grow_poly = [&](const Vec3i &seed, int conv, bool keep, Polyhedron3D &poly, LinearConstraint3D &cons) {

@@ -582,6 +582,8 @@ private:
   // to size poly_hor_ and if ith idx is true, it means we are using the ith
   // poly
   ::std::vector<bool> poly_used_idx_;
+  // the number of polyhedra the current corridor kept from the one before (they come first)
+  int poly_n_kept_ = 0;
   // if true remove corners when doing the RemoveZigZagSegments function:  When
   // close to the obstacles, we will cut corners and allow digonal motion which
   // is not ideal for Safe Corridor generation in edge cases
