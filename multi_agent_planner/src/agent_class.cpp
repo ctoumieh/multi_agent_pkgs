@@ -1718,6 +1718,68 @@ void Agent::GenerateSafeCorridor() {
     return v[0] < 0 || v[1] < 0 || v[2] < 0 || v[0] >= dim[0] || v[1] >= dim[1] || v[2] >= dim[2] ||
            grid[size_t(v[0]) + size_t(v[1]) * dim[0] + size_t(v[2]) * dim[0] * dim[1]] >= CVX_DCMP_OCC;
   };
+  // a point inside a polyhedron within the MPC's tolerance (1 um)
+  auto holds = [](const LinearConstraint3D &c, const ::Eigen::Vector3d &p) {
+    return ((c.A_ * p - c.b_).array() <= 1e-6).all();
+  };
+  // the agent's position starts the MPC's first segment, so the corridor must hold it: when no kept polyhedron does, the
+  // first new polyhedron is grown from the agent's voxel (the walk would start 1 cm ahead), keeping that whole voxel (the
+  // decomposition's sloped planes cut a third of the seed voxels; in 50 simulated flights the agent was once outside its
+  // corridor, 12 Dec 2026)
+  const ::Eigen::Vector3d p_agent = curr_pt;
+  bool agent_seed = true;
+  for (const LinearConstraint3D &c : poly_const_vec_new) {
+    agent_seed = agent_seed && !holds(c, p_agent);
+  }
+  // no kept polyhedron holds the agent and they fill the corridor: the last one gives way to the agent's (planning started
+  // again elsewhere, as the drone GUI's planning_stop / planning_start do, kept the polyhedra of before: every solve failed,
+  // and once a failed solve keeps the polyhedra the flown trajectory lies in, the planner never recovered; 13 Dec 2026,
+  // simulated)
+  if (agent_seed && n_poly >= poly_hor_ && n_poly > 0) {
+    poly_vec_new.pop_back();
+    poly_const_vec_new.pop_back();
+    poly_seeds_new.pop_back();
+    n_poly--;
+  }
+  // a polyhedron grown from a voxel (keep: holding that whole voxel)
+  auto grow_poly = [&](const Vec3i &seed, int conv, bool keep, Polyhedron3D &poly, LinearConstraint3D &cons) {
+    bool use_cvx_new = use_cvx_new_;
+    // first check if the seed is constrained from a given direction
+    if ((vg_util.IsOccupied(::Eigen::Vector3i(seed[0] - 1, seed[1], seed[2])) &&
+         vg_util.IsOccupied(::Eigen::Vector3i(seed[0] + 1, seed[1], seed[2]))) ||
+        (vg_util.IsOccupied(::Eigen::Vector3i(seed[0], seed[1] - 1, seed[2])) &&
+         vg_util.IsOccupied(::Eigen::Vector3i(seed[0], seed[1] + 1, seed[2]))) ||
+        (vg_util.IsOccupied(::Eigen::Vector3i(seed[0], seed[1], seed[2] - 1)) &&
+         vg_util.IsOccupied(::Eigen::Vector3i(seed[0], seed[1], seed[2] + 1)))) {
+      use_cvx_new = true;
+    }
+    // use point as seed for polyhedra
+    // check if use voxel grid based method or liu's method
+    poly = Polyhedron3D();
+    ::std::vector<int8_t> grid_data = vg_util.GetData();
+    if (use_cvx_) {
+      if (use_cvx_new) {
+        // if use new method
+        poly = ::convex_decomp_lib::GetPolyOcta3DNew(seed, grid_data, dim, n_it_decomp_, voxel_size, conv, origin, keep);
+      } else {
+        // use original method
+        poly = ::convex_decomp_lib::GetPolyOcta3D(seed, grid_data, dim, n_it_decomp_, voxel_size, conv, origin, keep);
+      }
+    } else {
+      // TODO (but not essential) : use liu's method
+    }
+
+    // convert polyhedron to linear constraints; first gets Vec3f point and second gets Vec3f normals defining hyperplanes
+    auto poly_inf = poly.cal_normals();
+    int size_poly = poly_inf.size();
+    MatDNf<3> A_poly(size_poly, 3);
+    VecDf b_poly(size_poly);
+    for (int i = 0; i < size_poly; i++) {
+      A_poly.row(i) = poly_inf[i].second;
+      b_poly(i) = poly_inf[i].first.dot(poly_inf[i].second);
+    }
+    cons = LinearConstraint3D(A_poly, b_poly);
+  };
   // whether the path walked so far went through a voxel free for the corridor
   bool reached_free = false;
   while (n_poly < poly_hor_) {
@@ -1755,16 +1817,20 @@ void Agent::GenerateSafeCorridor() {
     }
 
     // if the point is in at least one poly, continue to the next sampled
-    // point on the path
-    if (inside_at_least_one_poly) {
+    // point on the path (but first the agent's voxel when no polyhedron holds the agent)
+    if (inside_at_least_one_poly && !agent_seed) {
       continue;
     }
 
     // set curr_pt to the previous point
     ::Eigen::Vector3d seed_pt = curr_pt;
-    if (dist_next > 0) {
+    if (agent_seed) {
+      seed_pt = p_agent;
+    } else if (dist_next > 0) {
       seed_pt = curr_pt - ::std::min(samp_dist, dist_next) * diff / dist_next;
     }
+    const bool grow_agent = agent_seed;
+    agent_seed = false;
 
     // check if current point is not a previous seed
     Vec3i seed = voxel_of(seed_pt);
@@ -1787,8 +1853,10 @@ void Agent::GenerateSafeCorridor() {
     }
 
     // if the seed was already used for one of the polyhedra, continue to
-    // the next sampled point on the path
-    if (is_previous_seed) {
+    // the next sampled point on the path; not the agent's voxel: no kept polyhedron holds the agent, so one grown from that
+    // voxel left the agent out (the decomposition's sloped planes: a drone hovering on such a plane drifted 4e-6 out of its
+    // only polyhedron and 33 solves in a row failed, 13 Dec 2026)
+    if (is_previous_seed && !grow_agent) {
       continue;
     }
 
@@ -1800,62 +1868,22 @@ void Agent::GenerateSafeCorridor() {
     }
 
     /* generate polyhedron */
-    bool use_cvx = use_cvx_;
-    bool use_cvx_new = use_cvx_new_;
-    // first check if the seed is constrained from a given direction
-    if ((vg_util.IsOccupied(::Eigen::Vector3i(seed[0] - 1, seed[1], seed[2])) &&
-         vg_util.IsOccupied(
-             ::Eigen::Vector3i(seed[0] + 1, seed[1], seed[2]))) ||
-        (vg_util.IsOccupied(::Eigen::Vector3i(seed[0], seed[1] - 1, seed[2])) &&
-         vg_util.IsOccupied(
-             ::Eigen::Vector3i(seed[0], seed[1] + 1, seed[2]))) ||
-        (vg_util.IsOccupied(::Eigen::Vector3i(seed[0], seed[1], seed[2] - 1)) &&
-         vg_util.IsOccupied(
-             ::Eigen::Vector3i(seed[0], seed[1], seed[2] + 1)))) {
-      use_cvx_new = true;
-    }
     // first push seed into the new poly_seeds list
     Vec3f seed_world;
     seed_world[0] = seed[0] * voxel_size + voxel_size / 2 + origin[0];
     seed_world[1] = seed[1] * voxel_size + voxel_size / 2 + origin[1];
     seed_world[2] = seed[2] * voxel_size + voxel_size / 2 + origin[2];
     poly_seeds_new.push_back({seed_world(0), seed_world(1), seed_world(2)});
-    // use point as seed for polyhedra
-    // check if use voxel grid based method or liu's method
+    // (the agent's own polyhedron holds its whole voxel)
     Polyhedron3D poly_new;
-    ::std::vector<int8_t> grid_data = vg_util.GetData();
-    if (use_cvx) {
-      if (use_cvx_new) {
-        // if use new method
-        poly_new = ::convex_decomp_lib::GetPolyOcta3DNew(
-            seed, grid_data, dim, n_it_decomp_, voxel_size, -(n_poly + 1),
-            origin);
-      } else {
-        // use original method
-        poly_new = ::convex_decomp_lib::GetPolyOcta3D(seed, grid_data, dim,
-                                                      n_it_decomp_, voxel_size,
-                                                      -(n_poly + 1), origin);
-      }
-    } else {
-      // TODO (but not essential) : use liu's method
-    }
+    LinearConstraint3D cons_new;
+    grow_poly(seed, -(n_poly + 1), grow_agent, poly_new, cons_new);
 
     // increment the number of polyhedra
     n_poly = n_poly + 1;
 
-    // convert polyhedron to linear constraints and add it to the poly
-    // constraints vector; first gets Vec3f point and second gets Vec3f
-    // normals defining hyperplanes
-    auto poly_inf = poly_new.cal_normals();
-    int size_poly = poly_inf.size();
-    MatDNf<3> A_poly(size_poly, 3);
-    VecDf b_poly(size_poly);
-    for (int i = 0; i < size_poly; i++) {
-      A_poly.row(i) = poly_inf[i].second;
-      b_poly(i) = poly_inf[i].first.dot(poly_inf[i].second);
-    }
     poly_vec_new.push_back(poly_new);
-    poly_const_vec_new.push_back(LinearConstraint3D(A_poly, b_poly));
+    poly_const_vec_new.push_back(cons_new);
   }
 
   // save polyhedra and seeds

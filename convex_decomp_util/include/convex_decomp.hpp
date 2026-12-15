@@ -48,15 +48,16 @@ struct Border3D {
 /* Polyhedron3D GetHyperplanes3DSeed(Vec3f, Vec3f); */
 
 // function to get the convex polyhedron around a seed by inflating a convex
-// grid
+// grid; keep_seed: growth steps whose sloped planes would cut the seed voxel end the growth on that side, so the polyhedron
+// holds its whole seed voxel
 Polyhedron3D GetPolyOcta3D(Vec3i, std::vector<data_type> &, Vec3i, int, double, int,
-                           Vec3f);
+                           Vec3f, bool keep_seed = false);
 
 // function to get the convex polyhedron around a seed by inflating a
 // shape-aware convex grid
 Polyhedron3D GetPolyOcta3DNew(Vec3i seed, std::vector<data_type> &data,
                               Vec3i dim_3D, int n_it, double res_arg, int CONV,
-                              Vec3f origin);
+                              Vec3f origin, bool keep_seed = false);
 
 } // namespace convex_decomp_lib
 

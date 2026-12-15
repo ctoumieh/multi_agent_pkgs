@@ -2,8 +2,23 @@
 
 namespace convex_decomp_lib {
 
+// true when the sloped plane of a corner (between the two faces adj_faces_c, built at the end from the corner's point and
+// slope) leaves the whole seed voxel inside the polyhedron (the face planes always do)
+static bool CornerKeepsSeed(const Corner3D &corner, const Vec2i &adj_faces_c, const Vec3i *increments, const Vec3i &seed,
+                            double res) {
+  if (corner.slope <= 0) {
+    return true;
+  }
+  const int f1 = adj_faces_c(0), f2 = adj_faces_c(1);
+  const Vec3i n_int = corner.direction == f1 ? Vec3i(corner.slope * increments[f1] + increments[f2])
+                                             : Vec3i(corner.slope * increments[f2] + increments[f1]);
+  const Vec3f normal = n_int.cast<decimal_t>();
+  const Vec3f centre = (seed.cast<decimal_t>() + Vec3f::Constant(0.5)) * res;
+  return normal.dot(centre) + res / 2 * normal.cwiseAbs().sum() <= normal.dot(corner.position) + 1e-9;
+}
+
 Polyhedron3D GetPolyOcta3D(Vec3i seed, std::vector<data_type> &data, Vec3i dim_3D,
-                           int n_it, double res_arg, int CONV, Vec3f origin) {
+                           int n_it, double res_arg, int CONV, Vec3f origin, bool keep_seed) {
   Border3D borders[6];
   Vec3i faces_list[6];
 
@@ -331,6 +346,15 @@ Polyhedron3D GetPolyOcta3D(Vec3i seed, std::vector<data_type> &data, Vec3i dim_3
         //~ for(int j=0; j<border_real_tmp.size(); j++){
         //~ std::cout << "border_real_tmp" << border_real_tmp[j] << std::endl;
         //~ }
+        // keep_seed: a step whose sloped planes would cut the seed voxel ends the growth on this side
+        if (valid_border && keep_seed) {
+          for (int j = 0; j < 4; j++) {
+            if (!CornerKeepsSeed(corners_tmp[j], corner_adj_faces[adj_corners[idx](j)], increments, seed, res_arg)) {
+              valid_border = false;
+              break;
+            }
+          }
+        }
         if (valid_border) {
           borders[idx].cells = border_real_tmp;
 
@@ -623,7 +647,7 @@ bool SideIsEmpty(const std::deque<Vec3i> &borders_2d_real, Vec3i increment_i,
 
 Polyhedron3D GetPolyOcta3DNew(Vec3i seed, std::vector<data_type> &data,
                               Vec3i dim_3D, int n_it, double res_arg, int CONV,
-                              Vec3f origin) {
+                              Vec3f origin, bool keep_seed) {
   Border3D borders[6];
   Vec3i faces_list[6];
 
@@ -956,6 +980,15 @@ Polyhedron3D GetPolyOcta3DNew(Vec3i seed, std::vector<data_type> &data,
         //~ for(int j=0; j<border_real_tmp.size(); j++){
         //~ std::cout << "border_real_tmp" << border_real_tmp[j] << std::endl;
         //~ }
+        // keep_seed: a step whose sloped planes would cut the seed voxel ends the growth on this side
+        if (valid_border && keep_seed) {
+          for (int j = 0; j < 4; j++) {
+            if (!CornerKeepsSeed(corners_tmp[j], corner_adj_faces[adj_corners[idx](j)], increments, seed, res_arg)) {
+              valid_border = false;
+              break;
+            }
+          }
+        }
         if (valid_border && soft_valid_border) {
           bool valid_expansion = true;
           // check all corners on both sides
