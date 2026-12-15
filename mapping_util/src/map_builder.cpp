@@ -1499,20 +1499,31 @@ MapBuilder::MergeVoxelGrids(const ::voxel_grid_util::VoxelGrid &vg_old,
 void MapBuilder::SetUncertainToUnknown(::voxel_grid_util::VoxelGrid &vg) {
   ::voxel_grid_util::VoxelGrid vg_final = vg;
   int cube_size = ceil(inflation_dist_ / vg.GetVoxSize());
+  // a free voxel is unknown when an obstacle hidden in an unknown voxel would inflate it: the offsets of the inflation's own
+  // mask (CreateMask's test), not the whole cube, whose corners reached 0.69 m, beyond the inflation, into the insides of
+  // obstacles that no ray sees: voxels of a passage at the inflation limit next to an obstacle's edge stayed unknown however
+  // well the passage was seen, and the planner waited at them for good (13 Dec 2026, simulated rooms)
+  ::std::vector<::Eigen::Vector3i> offsets;
+  for (int i_new = -cube_size; i_new <= cube_size; i_new++) {
+    for (int j_new = -cube_size; j_new <= cube_size; j_new++) {
+      for (int k_new = -cube_size; k_new <= cube_size; k_new++) {
+        const double dist = ::std::hypot(::std::hypot(i_new, j_new), k_new);
+        if (::std::abs(dist - 1) * vg.GetVoxSize() < inflation_dist_) {
+          offsets.push_back(::Eigen::Vector3i(i_new, j_new, k_new));
+        }
+      }
+    }
+  }
   ::Eigen::Vector3i dim = vg.GetDim();
   for (int i = cube_size; i < dim[0] - cube_size; i++) {
     for (int j = cube_size; j < dim[1] - cube_size; j++) {
       for (int k = cube_size; k < dim[2] - cube_size; k++) {
         ::Eigen::Vector3i pt(i, j, k);
         if (vg.IsUnknown(pt)) {
-          for (int i_new = -cube_size; i_new <= cube_size; i_new++) {
-            for (int j_new = -cube_size; j_new <= cube_size; j_new++) {
-              for (int k_new = -cube_size; k_new <= cube_size; k_new++) {
-                ::Eigen::Vector3i neighbour(i + i_new, j + j_new, k + k_new);
-                if (!vg.IsOccupied(neighbour)) {
-                  vg_final.SetVoxelInt(neighbour, -1);
-                }
-              }
+          for (const ::Eigen::Vector3i &n : offsets) {
+            ::Eigen::Vector3i neighbour = pt + n;
+            if (!vg.IsOccupied(neighbour)) {
+              vg_final.SetVoxelInt(neighbour, -1);
             }
           }
         }

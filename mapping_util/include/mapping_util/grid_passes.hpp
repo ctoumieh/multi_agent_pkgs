@@ -1,6 +1,6 @@
 // grid_passes.hpp: counters -> the planner's grid with separable byte passes (ARM NEON): the classification (>= occupied_threshold
-// occupied 100, <= free_threshold free 0, else unknown -1), then the map builder's SetUncertainToUnknown (a cube of
-// ceil(inflation_dist / voxel) around every unknown voxel of the interior becomes unknown unless occupied), InflateObstacles (the
+// occupied 100, <= free_threshold free 0, else unknown -1), then the map builder's SetUncertainToUnknown (the inflation's mask
+// around every unknown voxel of the interior becomes unknown unless occupied), InflateObstacles (the
 // builder's CreateMask sphere) and its potential field (the same mask's values by squared distance), each as passes over the whole
 // grid instead of a mask stamped around every voxel. The same grid as the builder's own steps, voxel for voxel (11 Dec 2026: step
 // against step on every cloud of 6 synthetic runs at 20 and 10 cm, and the published maps of 24 synthetic runs against the builder
@@ -116,34 +116,6 @@ static void sweep(const G& g, int axis, const uint8_t* src, uint8_t* out, const 
     }
   }
 }
-static void dstep(const G& g, int axis, const uint8_t* in, uint8_t* out, int st) {
-  if (axis == 0) {
-#pragma omp parallel for schedule(static)
-    for (int z = 0; z < g.nz; z++)
-      for (int y = 0; y < g.ny; y++) {
-        const size_t b = size_t(g.nx) * (y + size_t(g.ny) * z);
-        const uint8_t* i = in + b;
-        uint8_t* o = out + b;
-        std::memcpy(o, i, g.nx);
-        fold<true>(o + st, i, g.nx - st, 0);
-        fold<true>(o, i + st, g.nx - st, 0);
-      }
-  }
-}
-static uint8_t* dilate_cube(const G& g, uint8_t* a, uint8_t* b, int w) {  // returns the buffer holding the result
-  uint8_t T[16];
-  for (int d = 0; d < 16; d++) T[d] = d <= w ? 1 : 0;
-  sweep(g, 2, a, b, T);
-  sweep(g, 1, b, a, T);
-  int hw = 0;
-  while (hw < w) {
-    const int st = std::min(hw + 1, w - hw);
-    dstep(g, 0, a, b, st);
-    std::swap(a, b);
-    hw += st;
-  }
-  return a;
-}
 static void sqdist(const G& g, uint8_t* a, uint8_t* b, int w) {
   uint8_t T[16];
   for (int d = 0; d < 16; d++) T[d] = d <= w ? uint8_t(d * d) : 255;
@@ -253,25 +225,28 @@ struct PostCtx {
       for (int y = 0; y < G_.ny; y++) {
         const size_t r = size_t(G_.nx) * (y + size_t(G_.ny) * z);
         uint8_t* ar = a.data() + r;
+        // the unknown margin: the inflation's squared distance from the interior's unknown voxels (sqdist's sources, 0), not
+        // the cube, whose corners reached 0.69 m, beyond the inflation, into obstacles' insides that no ray sees (13 Dec 2026)
         if (!(z >= cs && z < G_.nz - cs && y >= cs && y < G_.ny - cs)) {
-          std::memset(ar, 0, G_.nx);
+          std::memset(ar, 0xFF, G_.nx);
           continue;
         }
         const int8_t* orow = out + r;
         for (int x = 0; x < G_.nx; x += 16) {
           const int xx = std::min(x, G_.nx - 16);
-          vst1q_u8(ar + xx, vandq_u8(vceqq_u8(vreinterpretq_u8_s8(vld1q_s8(orow + xx)), vdupq_n_u8(255)), vdupq_n_u8(1)));
+          vst1q_u8(ar + xx, vmvnq_u8(vceqq_u8(vreinterpretq_u8_s8(vld1q_s8(orow + xx)), vdupq_n_u8(255))));
         }
-        std::memset(ar, 0, cs);
-        std::memset(ar + G_.nx - cs, 0, cs);
+        std::memset(ar, 0xFF, cs);
+        std::memset(ar + G_.nx - cs, 0xFF, cs);
       }
-    const uint8_t* dl = dilate_cube(g, a.data(), b.data(), cs);
+    sqdist(g, a.data(), b.data(), rinf);
+    const uint8x16_t lim_unk = vdupq_n_u8(uint8_t(inf_d2max));
     const int8x16_t unk = vdupq_n_s8(-1), occ = vdupq_n_s8(100);
 #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < N; i += 16) {
       const size_t j = std::min(i, N - 16);
       const int8x16_t o = vld1q_s8(out + j);
-      const uint8x16_t m = vandq_u8(vtstq_u8(vld1q_u8(dl + j), vld1q_u8(dl + j)), vmvnq_u8(vceqq_s8(o, occ)));
+      const uint8x16_t m = vandq_u8(vcleq_u8(vld1q_u8(b.data() + j), lim_unk), vmvnq_u8(vceqq_s8(o, occ)));
       vst1q_s8(out + j, vbslq_s8(m, unk, o));
     }
     const auto t2 = now();
