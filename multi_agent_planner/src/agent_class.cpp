@@ -1937,6 +1937,51 @@ void Agent::GenerateReferenceTrajectory() {
   /*   path_samp.push_back(path_curr[i]); */
   /* } */
 
+  // the reference follows the path only as far as the corridor holds it, measured along the path: its points are 0.4 m
+  // apart at 4 m/s, and where the corridor reached less far along a path that turns (one-voxel passages), the straight line
+  // to the first point beyond left the corridor at once, the reference was the agent's position alone and the agent stayed
+  // (13 Dec 2026, simulated rooms whose way through is one voxel wide). The path is walked in 1-cm steps from the starting
+  // point over the reference's length and cut at the furthest point the corridor holds: the corridor joins its polyhedra,
+  // so a stretch of path outside it before that point (a sloped plane cutting a corner of the path) is passed through the
+  // corridor (cut at the first point outside instead, such a stretch 3 cm from the agent kept it waiting for good: 13 Dec
+  // 2026, simulated room envs_v3 d1.8_s79)
+  if (!poly_const_vec_.empty() && path_samp.size() > 1) {
+    auto held = [&](const ::Eigen::Vector3d &q) {
+      for (const LinearConstraint3D &c : poly_const_vec_) {
+        if (((c.A_ * q - c.b_).array() <= 1e-6).all()) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const double horizon = n_hor_ * path_vel_max_ * dt_;
+    int cut_seg = -1;
+    ::Eigen::Vector3d cut_pt = ::Eigen::Vector3d::Zero();
+    double walked = 0;
+    for (int i = 0; i + 1 < int(path_samp.size()) && walked <= horizon; i++) {
+      const ::Eigen::Vector3d a(path_samp[i][0], path_samp[i][1], path_samp[i][2]);
+      const ::Eigen::Vector3d b(path_samp[i + 1][0], path_samp[i + 1][1], path_samp[i + 1][2]);
+      const double len = (b - a).norm();
+      const int n = ::std::max(1, int(::std::ceil(len / 0.01)));
+      for (int k = 1; k <= n && walked <= horizon; k++) {
+        const ::Eigen::Vector3d q = a + (b - a) * (double(k) / n);
+        walked += len / n;
+        if (held(q)) {
+          cut_seg = i;
+          cut_pt = q;
+        }
+      }
+    }
+    ::std::vector<::std::vector<double>> path_cut = {path_samp[0]};
+    for (int i = 1; i <= cut_seg; i++) {
+      path_cut.push_back(path_samp[i]);
+    }
+    if (cut_seg >= 0) {
+      path_cut.push_back({cut_pt[0], cut_pt[1], cut_pt[2]});
+    }
+    path_samp = path_cut;
+  }
+
   // sample from the path the reference trajectory
   ::std::vector<::std::vector<double>> traj_ref_curr = SamplePath(path_samp);
 
