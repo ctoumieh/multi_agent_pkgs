@@ -1878,6 +1878,13 @@ void Agent::GenerateSafeCorridor() {
     Polyhedron3D poly_new;
     LinearConstraint3D cons_new;
     grow_poly(seed, -(n_poly + 1), grow_agent, poly_new, cons_new);
+    // a polyhedron that leaves out the point it was grown for is grown again keeping its whole seed voxel: the walk takes
+    // that voxel as covered (a seed already) and grows the next polyhedron one voxel on, which meets the corridor on a face
+    // at best or comes out the same, and the corridor holds no path beyond the agent (13 and 15 Dec 2026, simulated rooms
+    // whose way through is one voxel high: the reference stopped at the agent and the agent stayed)
+    if (!grow_agent && !holds(cons_new, seed_pt)) {
+      grow_poly(seed, -(n_poly + 1), true, poly_new, cons_new);
+    }
 
     // increment the number of polyhedra
     n_poly = n_poly + 1;
