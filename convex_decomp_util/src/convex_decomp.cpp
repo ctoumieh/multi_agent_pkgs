@@ -206,6 +206,22 @@ Polyhedron3D GetPolyOcta3D(Vec3i seed, std::vector<data_type> &data, Vec3i dim_3
         //~ std::cout << "borders_2d_real[j].front()" << borders_2d_real[j][j_1]
         //<< std::endl; ~ } ~ }
 
+        // a side whose outermost lines hold no tested cell (cells in front of nothing are not tested): its limit for the
+        // next layer is the layer's tested cell furthest on that side. It was that of the side's own last line with
+        // tested cells: one voxel or more short when tested cells were added beyond it by the neighbouring sides' lines;
+        // the next layer then never tested the cells beyond, saw no retreat and made no sloped face.
+        for (int j = 0; j < 4; j++) {
+          if (borders_2d_real[j].empty()) {
+            Vec3i best = border_real_tmp.front();
+            for (const Vec3i &c : border_real_tmp) {
+              if (c.dot(increments_2d[j]) > best.dot(increments_2d[j])) {
+                best = c;
+              }
+            }
+            border_limit_tmp[j] = best;
+          }
+        }
+
         for (int j = 0; j < 4; j++) {
           Corner3D corner = corners_tmp[j];
           if (!borders_2d_real[j].empty()) {
@@ -285,6 +301,24 @@ Polyhedron3D GetPolyOcta3D(Vec3i seed, std::vector<data_type> &data, Vec3i dim_3
                   valid_border = false;
                   break;
                 }
+              }
+            }
+            // a retreat on a side whose edge has a sloped face: the face must pass through the new inner corner of the
+            // staircase or inside it, else cells that were never tested lie between the two. (The face of an edge can be
+            // started by either of its two faces; a first retreat of this one was taken as the face's next step
+            // wherever the face was.) The growth ends on this side.
+            if (dist_max > 0 && corner.slope > 0) {
+              const Vec2i cf = corner_adj_faces[adj_corners[idx](j)];
+              const Vec3i n_int = corner.direction == cf(0) ? Vec3i(corner.slope * increments[cf(0)] + increments[cf(1)])
+                                                            : Vec3i(corner.slope * increments[cf(1)] + increments[cf(0)]);
+              const Vec3i &fc = borders_2d_real[j].front();
+              const Vec3i &ia = increments[adj_faces[idx](j)];
+              const Vec3f p_new(fc(0) * res_arg - increments_i(0) * res_arg / 2 + ia(0) * res_arg / 2 + res_arg / 2,
+                                fc(1) * res_arg - increments_i(1) * res_arg / 2 + ia(1) * res_arg / 2 + res_arg / 2,
+                                fc(2) * res_arg - increments_i(2) * res_arg / 2 + ia(2) * res_arg / 2 + res_arg / 2);
+              if (n_int.cast<decimal_t>().dot(p_new - corner.position) < -1e-6 * res_arg) {
+                valid_border = false;
+                break;
               }
             }
           }
