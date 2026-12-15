@@ -51,6 +51,16 @@ Raycast(const ::Eigen::Vector3d &start, const ::Eigen::Vector3d &end,
   int x = (int)std::floor(start.x());
   int y = (int)std::floor(start.y());
   int z = (int)std::floor(start.z());
+  // a start exactly on a voxel boundary lies in the voxel the ray goes into: down an axis that is the voxel below, while
+  // floor gives the one above, and the walk then stayed one voxel off along that axis for the whole ray (a collision was
+  // reported at the far face of the obstacle's first voxel; 14 Dec 2026, simulated flights: the simulated drone is exactly
+  // on voxel boundaries at its start and wherever the MPC rests on a polyhedron's face)
+  if (end.x() < start.x() && start.x() == x)
+    x -= 1;
+  if (end.y() < start.y() && start.y() == y)
+    y -= 1;
+  if (end.z() < start.z() && start.z() == z)
+    z -= 1;
   int endX = (int)std::floor(end.x());
   int endY = (int)std::floor(end.y());
   int endZ = (int)std::floor(end.z());
