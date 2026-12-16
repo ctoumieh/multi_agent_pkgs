@@ -2129,12 +2129,14 @@ void Agent::GenerateReferenceTrajectory() {
       double dist = GetDistanceSquared(traj_ref_curr[i], traj_ref_curr[i + 1]);
       dist = ::std::sqrt(dist);
       if (dist > 1e-2) {
+        // along the path, towards the goal: the reference runs from the drone (index 0) to the goal, so the direction of
+        // travel at point i is i -> i + 1 (it was i + 1 -> i, a velocity reference opposite to the motion, since 3f7a1ee)
         v_x =
-            path_vel_ * (traj_ref_curr[i][0] - traj_ref_curr[i + 1][0]) / dist;
+            path_vel_ * (traj_ref_curr[i + 1][0] - traj_ref_curr[i][0]) / dist;
         v_y =
-            path_vel_ * (traj_ref_curr[i][1] - traj_ref_curr[i + 1][1]) / dist;
+            path_vel_ * (traj_ref_curr[i + 1][1] - traj_ref_curr[i][1]) / dist;
         v_z =
-            path_vel_ * (traj_ref_curr[i][2] - traj_ref_curr[i + 1][2]) / dist;
+            path_vel_ * (traj_ref_curr[i + 1][2] - traj_ref_curr[i][2]) / dist;
       } else {
         v_x = 0;
         v_y = 0;
