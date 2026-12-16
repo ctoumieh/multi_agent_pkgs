@@ -12,6 +12,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <array>
 #include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <mutex>
@@ -66,6 +67,25 @@ private:
   void CreateTrajectorySubsriberVector();
   // the other agents this step waits for and avoids (tracked_now_), from relloc_agents / ignored_agents and swarm_tf_node's tracked set
   void UpdateTrackedPeers();
+  // inter-agent planes as linear rows, join episodes, capped slack (16 Dec 2026; parameters pair_planes_linear, join_planes,
+  // join_slack_weight, pair_slack_max; all off: as before)
+  struct PairRow {
+    int k0, k1;          // the states the row holds (k0 == k1: one)
+    double n[3], rhs;    // n . p <= rhs
+    int slack;           // 0 none, 1 join episode, 2 capped (relloc pairs)
+  };
+  bool PairRowsLinear() const { return pair_planes_linear_ || join_planes_ || pair_slack_max_ > 0; }
+  void PairPlane(const Vec3f &pos_curr, const Vec3f &pos_other, Vec3f *plane_point, Vec3f *plane_normal_final) const;
+  bool PairCertificate(int j) const;
+  void UpdatePairModes();
+  bool pair_planes_linear_ = false, join_planes_ = false;
+  double join_slack_weight_ = 1.0e4, pair_slack_max_ = 0.0;
+  ::std::vector<PairRow> pair_rows_;
+  ::std::vector<int> pair_mode_;
+  ::std::vector<bool> pair_included_, pair_clear_, rejoin_pending_;
+  ::std::vector<::std::array<double, 4>> ep_plane_;
+  ::std::vector<GRBVar> ep_slack_grb_, cap_slack_grb_;
+  ::std::vector<GRBConstr> pair_constr_grb_;
   void TrackedCallback(const ::std_msgs::msg::String::SharedPtr &msg);
 
   // trajectory subscriber callback function

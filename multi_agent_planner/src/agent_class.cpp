@@ -1,4 +1,6 @@
 #include "agent_class.hpp"
+#include <cstdlib>
+#include <algorithm>
 #include "poly_overlap.hpp"
 #include <sstream>
 
@@ -283,6 +285,8 @@ void Agent::TrajPlanningIteration() {
     traj_comp_time_wall_ms *= 1e-6;
     // save wall computation time
     comp_time_tot_wall_.push_back(traj_comp_time_wall_ms);
+    if (::std::getenv("PLANNER_DIAG"))
+      ::std::cout << "STEP id " << id_ << " wall_ms " << traj_comp_time_wall_ms << " skipped " << skip_planning_ << ::std::endl;
 
     // keep the previous trajectory if the computation time is bigger than the
     // planning period and update the planning start time accordingly
@@ -752,12 +756,21 @@ void Agent::TrackedCallback(const ::std_msgs::msg::String::SharedPtr &msg) {
   ::std::vector<bool> set(n_rob_, false);
   ::std::istringstream in(msg->data);
   ::std::string frame;
+  ::std::vector<int> rejoin;
   while (in >> frame) {
+    // "<frame>!": swarm_tf_node saw relloc's transform for that drone jump: it joins again (UpdatePairModes)
+    const bool jumped = !frame.empty() && frame.back() == '!';
+    if (jumped) frame.pop_back();
     for (int k = 0; k < int(agent_frames_.size()) && k < n_rob_; k++) {
-      if (agent_frames_[k] == frame) set[k] = true;
+      if (agent_frames_[k] == frame) {
+        set[k] = true;
+        if (jumped) rejoin.push_back(k);
+      }
     }
   }
   tracked_mtx_.lock();
+  if (int(rejoin_pending_.size()) != n_rob_) rejoin_pending_.assign(n_rob_, false);
+  for (int k : rejoin) rejoin_pending_[k] = true;
   tracked_set_ = set;
   tracked_time_ = now().seconds();
   tracked_mtx_.unlock();
@@ -869,6 +882,13 @@ void Agent::PublishTrajectoryFull() {
 
   // set the time step
   traj_msg.dt = dt_;
+
+  // the join episodes and the plan checks of this step (UpdatePairModes)
+  for (int j = 0; j < int(pair_mode_.size()); j++) {
+    if (j == id_) continue;
+    if (pair_mode_[j] == 1) traj_msg.episode_ids.push_back(j);
+    if (j < int(pair_clear_.size()) && pair_clear_[j]) traj_msg.clear_ids.push_back(j);
+  }
 
   // publish the trajectory message
   traj_full_pub_->publish(traj_msg);
@@ -1178,6 +1198,10 @@ void Agent::SolveOptimizationProblem() {
     }
   }
 
+  // the slack of the inter-agent rows (join episodes, capped slack of relloc pairs): linear, heavy
+  for (auto &v : ep_slack_grb_) obj_i += join_slack_weight_ * v;
+  for (auto &v : cap_slack_grb_) obj_i += join_slack_weight_ * v;
+
   // add interpolation variable to push first state towards actual state
   obj_i += -r_alpha_pos_ * alpha_pos_grb_;
   obj_i += -r_alpha_vel_ * alpha_vel_grb_;
@@ -1261,6 +1285,22 @@ void Agent::SolveOptimizationProblem() {
     x_grb_[0][i].set(GRB_DoubleAttr_UB, state_curr_[i]);
   }
 
+  // the inter-agent rows (PairRowsLinear): replaced every solve
+  for (auto &c : pair_constr_grb_) {
+    model_.remove(c);
+  }
+  pair_constr_grb_.clear();
+  for (const auto &r : pair_rows_) {
+    for (int k : {r.k0, r.k1}) {
+      if (k > n_hor_) continue;
+      GRBLinExpr e = r.n[0] * x_grb_[k][0] + r.n[1] * x_grb_[k][1] + r.n[2] * x_grb_[k][2];
+      if (r.slack == 1 && !ep_slack_grb_.empty()) e -= ep_slack_grb_[k];
+      if (r.slack == 2 && !cap_slack_grb_.empty()) e -= cap_slack_grb_[k];
+      pair_constr_grb_.push_back(model_.addConstr(e <= r.rhs));
+      if (r.k0 == r.k1) break;
+    }
+  }
+
   // remove previous polyhedra constraints
   if (at_least_1_poly_constr_grb_.size() > 0) {
     for (int i = 0; i < int(at_least_1_poly_constr_grb_.size()); i++) {
@@ -1330,6 +1370,27 @@ void Agent::SolveOptimizationProblem() {
   ::std::vector<::std::vector<double>> control_curr = control_curr_;
   try {
     model_.optimize();
+    if (::std::getenv("PLANNER_DIAG")) {   // diagnostics: the solver's status, runtime and slack of this solve
+      const int st = model_.get(GRB_IntAttr_Status), solc = model_.get(GRB_IntAttr_SolCount);
+      double slack = 0;
+      if (solc > 0) {
+        for (auto &v : ep_slack_grb_) slack += v.get(GRB_DoubleAttr_X);
+        for (auto &v : cap_slack_grb_) slack += v.get(GRB_DoubleAttr_X);
+      }
+      int n_ep = 0;
+      for (int m : pair_mode_) n_ep += m == 1;
+      ::std::cout << "DIAG id " << id_ << " stamp " << now().nanoseconds() / 1000000 << " status " << st << " solcount " << solc
+                  << " runtime_ms " << model_.get(GRB_DoubleAttr_Runtime) * 1e3 << " rows " << pair_rows_.size()
+                  << " episodes " << n_ep << " slack " << slack;
+      for (int j = 0; j < n_rob_; j++) {
+        const auto &t = traj_other_agents_[j];
+        if (j == id_ || t.states.size() < 2) continue;
+        const double dx = t.states[1].position[0] - state_curr_[0], dy = t.states[1].position[1] - state_curr_[1],
+                     dz = t.states[1].position[2] - state_curr_[2];
+        ::std::cout << " dist_" << j << " " << ::std::sqrt(dx * dx + dy * dy + dz * dz);
+      }
+      ::std::cout << ::std::endl;
+    }
     /* save the result of the optimization to the member variables */
     // first clear previous results
     traj_curr_.clear();
@@ -1511,6 +1572,8 @@ void Agent::GenerateTimeAwareSafeCorridor() {
   // first clear and resize the previous time aware safe corridor
   poly_const_final_vec_.clear();
   poly_const_final_vec_.resize(n_hor_);
+  pair_rows_.clear();
+  if (join_planes_) UpdatePairModes();
 
   // go through every discrete point and add hyperplanes to the safe
   // corridor
@@ -1556,60 +1619,20 @@ void Agent::GenerateTimeAwareSafeCorridor() {
                         traj.states[i + 1].position[2]);
 
         // get the normal vector
-        Vec3f plane_normal = pos_other - pos_curr;
-        Vec3f plane_normal_normalized = plane_normal.normalized();
-
-        // get the midpoint between the positions
-        Vec3f pos_mid = (pos_curr + pos_other) / 2;
-
-        // compute the distance using the the ellipsoid function
-        double angle_x_axis =
-            M_PI_2 - ::std::fabs(::std::acos(plane_normal_normalized(2)));
-        double t_val = ::std::atan(drone_radius_ / drone_z_offset_ *
-                                   ::std::tan(angle_x_axis));
-        double x_val = drone_radius_ * ::std::cos(t_val);
-        double y_val = drone_z_offset_ * ::std::sin(t_val);
-        double safety_dist = ::std::hypot(x_val, y_val);
-
-        // compute the plane point
-        Vec3f plane_point =
-            pos_mid - ::std::min(2 * safety_dist, plane_normal.norm()) / 2 *
-                          plane_normal_normalized;
-
-        /* get the final normal vector after adding the perturbations */
-        // first set up the perturbation vectors
-        Vec3f up(0, 0, 1);
-        Vec3f up_2(0, 1, 0);
-        Vec3f right = plane_normal_normalized.cross(up) +
-                      plane_normal_normalized.cross(up_2);
-        Vec3f up_final = plane_normal_normalized.cross(up_2);
-        // setup the perturbation variables
-        double var_tmp = 0.1;
-        // the perturbation that is time varying should be the same for
-        // all agents to guanrantee symmetry/safety; this is done by using
-        // the fact that the clocks are synchranized
-        auto t_wall = ::std::chrono::high_resolution_clock::now();
-        // get the time in milliseconds
-        long long t_wall_ms =
-            ::std::chrono::duration_cast<std::chrono::milliseconds>(
-                t_wall.time_since_epoch())
-                .count();
-        // compute perturbation based on time; it is based on the quotient
-        // of the division of the time in milliseconds by the planning step
-        long long pert_int = (t_wall_ms) / (dt_ * step_plan_ * 1e3);
-        // the perturbation variable need to account for the fact that every
-        // new iteration, it is changing the previous hyperplanes of all the
-        // trajectory which may render the trajectory infeasible; need
-        // modification to account for that
-        double pert = 0; // pert_int % 50 / 1000;
-        // compute the final plane normal by adding the perturbations to
-        // the original plane normal
-        Vec3f plane_normal_final = (var_tmp + pert) * right +
-                                   (var_tmp * up_final) +
-                                   plane_normal_normalized;
-        // generate the hyperplane and add it to the polyhedra
-        Hyperplane3D hp_rob = Hyperplane3D(plane_point, plane_normal_final);
-        poly_const_vec = AddHyperplane(poly_const_vec, hp_rob);
+        Vec3f plane_point, plane_normal_final;
+        PairPlane(pos_curr, pos_other, &plane_point, &plane_normal_final);
+        if (PairRowsLinear()) {
+          // the same constraint as a row in every polyhedron (exactly one polyhedron holds each step): two linear rows on
+          // x_i and x_{i+1}; a pair in a join episode has its own plane instead (UpdatePairModes)
+          if (!(j < int(pair_mode_.size()) && pair_mode_[j] == 1)) {
+            pair_rows_.push_back({i, i + 1, plane_normal_final(0), plane_normal_final(1), plane_normal_final(2),
+                                  plane_normal_final.dot(plane_point),
+                                  (pair_slack_max_ > 0 && j < int(relloc_agent_.size()) && relloc_agent_[j]) ? 2 : 0});
+          }
+        } else {
+          Hyperplane3D hp_rob = Hyperplane3D(plane_point, plane_normal_final);
+          poly_const_vec = AddHyperplane(poly_const_vec, hp_rob);
+        }
       }
     }
     // add the time aware safe corridor corresponding to the discrete
@@ -1617,8 +1640,131 @@ void Agent::GenerateTimeAwareSafeCorridor() {
     poly_const_final_vec_[i] = poly_const_vec;
   }
 
+  // a pair in a join episode: its frozen plane on x_3..x_n (x_1, x_2 are set by the present state), with slack
+  for (int j = 0; j < int(pair_mode_.size()); j++) {
+    if (j == id_ || pair_mode_[j] != 1) continue;
+    for (int k = 3; k <= n_hor_; k++) {
+      pair_rows_.push_back({k, k, ep_plane_[j][0], ep_plane_[j][1], ep_plane_[j][2], ep_plane_[j][3], 1});
+    }
+  }
+
   // save computation time
   comp_time_tasc_.push_back((double)(clock() - t_start) / CLOCKS_PER_SEC * 1e3);
+}
+
+void Agent::PairPlane(const Vec3f &pos_curr, const Vec3f &pos_other, Vec3f *plane_point, Vec3f *plane_normal_final) const {
+  // the time-aware plane between two planned positions (as built since the planner's first version)
+  Vec3f plane_normal = pos_other - pos_curr;
+  Vec3f plane_normal_normalized = plane_normal.normalized();
+  Vec3f pos_mid = (pos_curr + pos_other) / 2;
+  // the distance along the normal with the drone's ellipsoid
+  double angle_x_axis = M_PI_2 - ::std::fabs(::std::acos(plane_normal_normalized(2)));
+  double t_val = ::std::atan(drone_radius_ / drone_z_offset_ * ::std::tan(angle_x_axis));
+  double x_val = drone_radius_ * ::std::cos(t_val);
+  double y_val = drone_z_offset_ * ::std::sin(t_val);
+  double safety_dist = ::std::hypot(x_val, y_val);
+  // closer than twice the safety distance: through this agent's own position
+  *plane_point = pos_mid - ::std::min(2 * safety_dist, plane_normal.norm()) / 2 * plane_normal_normalized;
+  // the fixed tilt of the normal (the time-varying perturbation is 0)
+  Vec3f up(0, 0, 1);
+  Vec3f up_2(0, 1, 0);
+  Vec3f right = plane_normal_normalized.cross(up) + plane_normal_normalized.cross(up_2);
+  Vec3f up_final = plane_normal_normalized.cross(up_2);
+  double var_tmp = 0.1;
+  *plane_normal_final = var_tmp * right + (var_tmp * up_final) + plane_normal_normalized;
+}
+
+bool Agent::PairCertificate(int j) const {
+  // both agents' previous plans, shifted by one step, satisfy the time-aware planes built from them: the next solve with
+  // those planes has a solution (the shifted plan), and the two drones decide alike from the same two plans
+  const auto &t = traj_other_agents_[j];
+  auto own = [&](int k) {
+    k = ::std::min(k, int(traj_curr_.size()) - 1);
+    return Vec3f(traj_curr_[k][0], traj_curr_[k][1], traj_curr_[k][2]);
+  };
+  auto oth = [&](int k) {
+    k = ::std::min(k, int(t.states.size()) - 1);
+    return Vec3f(t.states[k].position[0], t.states[k].position[1], t.states[k].position[2]);
+  };
+  const double tol = 1e-4;
+  for (int i = 0; i < n_hor_; i++) {
+    Vec3f q, n, q2, n2;
+    PairPlane(own(i + 1), oth(i + 1), &q, &n);
+    if (n.dot(own(i + 1) - q) > tol || n.dot(own(i + 2) - q) > tol) return false;
+    PairPlane(oth(i + 1), own(i + 1), &q2, &n2);
+    if (n2.dot(oth(i + 1) - q2) > tol || n2.dot(oth(i + 2) - q2) > tol) return false;
+  }
+  return true;
+}
+
+void Agent::UpdatePairModes() {
+  // join episodes (16 Dec 2026, join_planes). An agent that joins this one's avoidance (first included, included again after
+  // dropping out, or marked by swarm_tf_node after a jump of relloc's transform) while the two previous plans fail
+  // PairCertificate, or whose own trajectory declares an episode with this agent, gets one plane for the whole horizon
+  // instead of the time-aware planes: rebuilt every step from the two drones' positions at x_2 (the last one the present
+  // state sets), two drone radii between the sides, on x_3..x_n, with slack. Both agents compute it from the same two plans.
+  // The episode ends when this agent's check passes and the other agent reported its own check passed; the pair then keeps
+  // the time-aware planes until it joins again.
+  if (int(pair_mode_.size()) != n_rob_) {
+    pair_mode_.assign(n_rob_, 0);
+    pair_included_.assign(n_rob_, false);
+    pair_clear_.assign(n_rob_, false);
+    ep_plane_.assign(n_rob_, {0.0, 0.0, 0.0, 0.0});
+  }
+  ::std::vector<bool> rejoin(n_rob_, false);
+  tracked_mtx_.lock();
+  if (int(rejoin_pending_.size()) == n_rob_) {
+    rejoin = rejoin_pending_;
+    rejoin_pending_.assign(n_rob_, false);
+  }
+  tracked_mtx_.unlock();
+  const bool diag = ::std::getenv("PLANNER_DIAG") != nullptr;
+  auto lists = [](const ::std::vector<int32_t> &v, int k) { return ::std::find(v.begin(), v.end(), k) != v.end(); };
+  for (int j = 0; j < n_rob_; j++) {
+    if (j == id_) continue;
+    const auto &t = traj_other_agents_[j];
+    const bool inc = t.states.size() > size_t(n_hor_) && traj_curr_.size() > size_t(n_hor_);
+    if (!inc) {
+      pair_mode_[j] = 0;
+      pair_included_[j] = false;
+      pair_clear_[j] = false;
+      continue;
+    }
+    const bool cert = PairCertificate(j);
+    pair_clear_[j] = cert;
+    const bool peer_ep = lists(t.episode_ids, id_) && !lists(t.clear_ids, id_);   // the other agent is in an episode with us
+    const bool peer_clear = lists(t.clear_ids, id_);
+    bool enter = false;
+    if (!pair_included_[j] || rejoin[j]) {
+      pair_included_[j] = true;
+      enter = !cert || peer_ep;
+      if (!enter && pair_mode_[j] == 0 && diag)
+        ::std::cout << "JOIN id " << id_ << " other " << j << " clean" << (rejoin[j] ? " (rejoin)" : "") << ::std::endl;
+    } else if (pair_mode_[j] == 0) {
+      enter = peer_ep;
+    } else if (cert && peer_clear) {
+      pair_mode_[j] = 0;
+      if (diag) ::std::cout << "JOIN id " << id_ << " other " << j << " episode over" << ::std::endl;
+      continue;
+    }
+    if (enter && pair_mode_[j] == 0 && diag)
+      ::std::cout << "JOIN id " << id_ << " other " << j << " episode" << (rejoin[j] ? " (rejoin)" : "")
+                  << (peer_ep ? " (declared by the other)" : "") << ::std::endl;
+    if (enter) pair_mode_[j] = 1;
+    if (pair_mode_[j] == 1) {
+      Vec3f c(traj_curr_[3][0], traj_curr_[3][1], traj_curr_[3][2]);
+      Vec3f o(t.states[3].position[0], t.states[3].position[1], t.states[3].position[2]);
+      Vec3f d = o - c;
+      if (d.norm() < 1e-6) {
+        c = Vec3f(traj_curr_[1][0], traj_curr_[1][1], traj_curr_[1][2]);
+        o = Vec3f(t.states[1].position[0], t.states[1].position[1], t.states[1].position[2]);
+        d = o - c;
+      }
+      const Vec3f n = d.norm() > 1e-9 ? Vec3f(d / d.norm()) : Vec3f(1, 0, 0);
+      const Vec3f m = (c + o) / 2;
+      ep_plane_[j] = {n(0), n(1), n(2), n.dot(m) - drone_radius_};
+    }
+  }
 }
 
 ::std::vector<LinearConstraint3D>
@@ -2798,6 +2944,16 @@ void Agent::CreateGurobiModel() {
     tmp_vars.clear();
   }
 
+  // slack of the inter-agent rows, per state (only with join_planes / pair_slack_max)
+  if (join_planes_) {
+    for (int i = 0; i <= n_hor_; i++)
+      ep_slack_grb_.push_back(model_.addVar(0.0, GRB_INFINITY, 0.0, GRB_CONTINUOUS, "ep_slack_" + ::std::to_string(i)));
+  }
+  if (pair_slack_max_ > 0) {
+    for (int i = 0; i <= n_hor_; i++)
+      cap_slack_grb_.push_back(model_.addVar(0.0, pair_slack_max_, 0.0, GRB_CONTINUOUS, "cap_slack_" + ::std::to_string(i)));
+  }
+
   // add alpha to constrain first state between predicted and actual
   alpha_pos_grb_ = model_.addVar(0.0, 1.0, 0.0, GRB_CONTINUOUS, "alpha_pos");
   alpha_vel_grb_ = model_.addVar(0.0, 1.0, 0.0, GRB_CONTINUOUS, "alpha_vel");
@@ -2919,6 +3075,10 @@ void Agent::DeclareRosParameters() {
   declare_parameter("agent_frames", ::std::vector<::std::string>{});
   declare_parameter("tracked_topic", "");
   declare_parameter("tracked_timeout_s", 0.5);
+  declare_parameter("pair_planes_linear", false);
+  declare_parameter("join_planes", false);
+  declare_parameter("join_slack_weight", 1.0e4);
+  declare_parameter("pair_slack_max", 0.0);
   declare_parameter("id", 0);
   declare_parameter("n_x", 9);
   declare_parameter("n_u", 3);
@@ -3004,6 +3164,10 @@ void Agent::InitializeRosParameters() {
   agent_frames_ = get_parameter("agent_frames").as_string_array();
   tracked_topic_ = get_parameter("tracked_topic").as_string();
   tracked_timeout_s_ = get_parameter("tracked_timeout_s").as_double();
+  pair_planes_linear_ = get_parameter("pair_planes_linear").as_bool();
+  join_planes_ = get_parameter("join_planes").as_bool();
+  join_slack_weight_ = get_parameter("join_slack_weight").as_double();
+  pair_slack_max_ = get_parameter("pair_slack_max").as_double();
   tracked_set_.assign(n_rob_, false);
   tracked_now_.assign(n_rob_, true);
   id_ = get_parameter("id").as_int();

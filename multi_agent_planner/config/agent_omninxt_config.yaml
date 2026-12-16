@@ -56,3 +56,10 @@
     error_threshold: 0.35 # if error bigger than this value, use state estimate instead of predicted estimate (0.25 fired on normal tracking error in hard turns: nxt3 20 Oct 2026, p99 0.23 m)
     r_alpha_pos_: 1000.0 # alpha weight for the position
     r_alpha_vel_: 1000.0 # alpha weight for the velocity
+    # the other drones (16 Dec 2026): the time-aware planes as plain rows (the same constraint, solves 15-18 ms at p95 instead
+    # of 68-80 with two drones); join episodes (one plane per plan for a drone that joins on a conflicting course: no
+    # infeasible solve); slack up to 5 cm on the time-aware planes of drones placed through relloc (relloc's jitter)
+    pair_planes_linear: true
+    join_planes: true
+    join_slack_weight: 10000.0
+    pair_slack_max: 0.05

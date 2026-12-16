@@ -659,8 +659,12 @@ void MapBuilder::TrackedCallback(const ::std_msgs::msg::String::SharedPtr msg) {
   std::lock_guard<std::mutex> lk(tracked_mtx_);
   const bool fresh = now - tracked_time_ <= tracked_timeout_s_;
   while (in >> frame) {
+    // "<frame>!": relloc's transform for that drone jumped (swarm_tf_node): its poses before now are not comparable, it
+    // starts anew as a stale set does
+    const bool jumped = !frame.empty() && frame.back() == '!';
+    if (jumped) frame.pop_back();
     const auto it = tracked_since_.find(frame);
-    since[frame] = (fresh && it != tracked_since_.end()) ? it->second : now;  // a stale set starts every frame anew
+    since[frame] = (fresh && !jumped && it != tracked_since_.end()) ? it->second : now;  // a stale set starts every frame anew
   }
   tracked_since_ = since;
   tracked_time_ = now;
