@@ -1,5 +1,6 @@
 #include "agent_class.hpp"
 #include "poly_overlap.hpp"
+#include <sstream>
 
 namespace multi_agent_planner {
 Agent::Agent()
@@ -81,6 +82,10 @@ Agent::Agent()
 
   // create subscriber vector to other agents
   CreateTrajectorySubsriberVector();
+  if (!tracked_topic_.empty()) {
+    tracked_sub_ = create_subscription<::std_msgs::msg::String>(
+        tracked_topic_, 10, [this](const ::std_msgs::msg::String::SharedPtr msg) { this->TrackedCallback(msg); });
+  }
 
   // create publisher for health
   health_pub_ = create_publisher<::std_msgs::msg::String>("/drone_health", 10);
@@ -229,6 +234,13 @@ void Agent::TrajPlanningIteration() {
       traj_other_mtx_[i].lock();
       traj_other_agents_[i] = traj_other_agents_queue_[i];
       traj_other_mtx_[i].unlock();
+    }
+    // the agents this step waits for and avoids; the others' trajectories are left out (an empty one is skipped everywhere)
+    UpdateTrackedPeers();
+    for (int i = 0; i < n_rob_; i++) {
+      if (i != id_ && !tracked_now_[i]) {
+        traj_other_agents_[i] = ::multi_agent_planner_msgs::msg::Trajectory();
+      }
     }
 
     // check if we received the other trajectories on time
@@ -723,16 +735,41 @@ void Agent::CreateTrajectorySubsriberVector() {
   // assign the callback function to each element of the vector with an argument
   // (which is the id of the other agent)
   for (int i = 0; i < n_rob_; i++) {
-    if (i != id_) {
+    if (i != id_ && !ignored_agent_[i]) {
       ::std::string topic_name_i = topic_name_ + "_" + ::std::to_string(i);
+      // a relloc agent's trajectory as swarm_tf_node puts it into this frame (its own traj_full is in its frame)
       traj_other_sub_vec_[i] =
           create_subscription<::multi_agent_planner_msgs::msg::Trajectory>(
-              topic_name_i + "/traj_full", 10,
+              topic_name_i + (relloc_agent_[i] ? "/traj_relloc" : "/traj_full"), 10,
               [this,
                i](const ::multi_agent_planner_msgs::msg::Trajectory::SharedPtr
                       msg) { this->TrajectoryOtherAgentsCallback(msg, i); });
     }
   }
+}
+
+void Agent::TrackedCallback(const ::std_msgs::msg::String::SharedPtr &msg) {
+  ::std::vector<bool> set(n_rob_, false);
+  ::std::istringstream in(msg->data);
+  ::std::string frame;
+  while (in >> frame) {
+    for (int k = 0; k < int(agent_frames_.size()) && k < n_rob_; k++) {
+      if (agent_frames_[k] == frame) set[k] = true;
+    }
+  }
+  tracked_mtx_.lock();
+  tracked_set_ = set;
+  tracked_time_ = now().seconds();
+  tracked_mtx_.unlock();
+}
+
+void Agent::UpdateTrackedPeers() {
+  tracked_mtx_.lock();
+  const bool fresh = now().seconds() - tracked_time_ <= tracked_timeout_s_;
+  for (int i = 0; i < n_rob_; i++) {
+    tracked_now_[i] = !ignored_agent_[i] && (!relloc_agent_[i] || (fresh && tracked_set_[i]));
+  }
+  tracked_mtx_.unlock();
 }
 
 void Agent::TrajectoryOtherAgentsCallback(
@@ -1607,7 +1644,7 @@ void Agent::CheckOthersTrajectories() {
   skip_planning_ = false;
   double planning_start_time = planning_start_time_hist_.back();
   for (int i = 0; i < n_rob_; i++) {
-    if (i != id_) {
+    if (i != id_ && tracked_now_[i]) {
       ::multi_agent_planner_msgs::msg::Trajectory traj = traj_other_agents_[i];
       double time_diff = fabs(traj.planning_start_time - planning_start_time +
                               dt_ * step_plan_);
@@ -2877,6 +2914,11 @@ void Agent::DeclareRosParameters() {
   declare_parameter("topic_name", "agent");
   declare_parameter("world_frame", "world");
   declare_parameter("n_rob", 1);
+  declare_parameter("relloc_agents", ::std::vector<int64_t>{});
+  declare_parameter("ignored_agents", ::std::vector<int64_t>{});
+  declare_parameter("agent_frames", ::std::vector<::std::string>{});
+  declare_parameter("tracked_topic", "");
+  declare_parameter("tracked_timeout_s", 0.5);
   declare_parameter("id", 0);
   declare_parameter("n_x", 9);
   declare_parameter("n_u", 3);
@@ -2947,6 +2989,23 @@ void Agent::InitializeRosParameters() {
   topic_name_ = get_parameter("topic_name").as_string();
   world_frame_ = get_parameter("world_frame").as_string();
   n_rob_ = get_parameter("n_rob").as_int();
+  relloc_agent_.assign(n_rob_, false);
+  ignored_agent_.assign(n_rob_, false);
+  // copies: as_integer_array() refers into the Parameter that get_parameter() returns, which a range-for over it would destroy
+  // before the loop (the loop then read freed memory and set nothing)
+  const ::std::vector<int64_t> relloc_list = get_parameter("relloc_agents").as_integer_array();
+  const ::std::vector<int64_t> ignored_list = get_parameter("ignored_agents").as_integer_array();
+  for (const int64_t k : relloc_list) {
+    if (k >= 0 && k < n_rob_) relloc_agent_[k] = true;
+  }
+  for (const int64_t k : ignored_list) {
+    if (k >= 0 && k < n_rob_) ignored_agent_[k] = true;
+  }
+  agent_frames_ = get_parameter("agent_frames").as_string_array();
+  tracked_topic_ = get_parameter("tracked_topic").as_string();
+  tracked_timeout_s_ = get_parameter("tracked_timeout_s").as_double();
+  tracked_set_.assign(n_rob_, false);
+  tracked_now_.assign(n_rob_, true);
   id_ = get_parameter("id").as_int();
   n_x_ = get_parameter("n_x").as_int();
   n_u_ = get_parameter("n_u").as_int();

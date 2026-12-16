@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <omp.h>
@@ -112,6 +113,18 @@ private:
   bool use_vision_;
   bool save_stats_; // Flag to enable saving
   std::vector<std::string> swarm_frames_;
+  // the drones placed only through relloc (16 Dec 2026): cut out of the cloud only while swarm_tf_node's tracked set (tracked_topic,
+  // fresh within tracked_timeout_s) holds them, and only in clouds taken since they joined it (tf2 would interpolate across the gap
+  // before); otherwise their points stay, as an obstacle
+  std::vector<std::string> gated_frames_;
+  std::string tracked_topic_;
+  double tracked_timeout_s_ = 0.5;
+  std::mutex tracked_mtx_;
+  std::map<std::string, double> tracked_since_;  // frame -> when it joined the set (absent: not in it)
+  double tracked_time_ = -1e18;                  // the set's last message
+  ::rclcpp::Subscription<::std_msgs::msg::String>::SharedPtr tracked_sub_;
+  void TrackedCallback(const ::std_msgs::msg::String::SharedPtr msg);
+  bool CutDrone(const std::string &frame, double cloud_stamp);
   bool drone_filter_sphere_ = true;
   double drone_sphere_radius_ = 0.35;
   double filter_radius_;

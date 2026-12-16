@@ -36,6 +36,29 @@ def launch_nodes(context, *args, **kwargs):
     except Exception as e:
         raise RuntimeError(f"Failed to parse swarm_frames: {e}")
 
+    # The other drones per frame mode (16 Dec 2026, the fleet's drone_launch.py.j2): relloc_agents are placed only through relloc
+    # (their trajectories on /agent_<k>/traj_relloc from swarm_tf_node, waited for and avoided only while tracked_topic lists their
+    # frame; gated_frames: the same drones for the map builder's cut), ignored_agents have no common frame (never avoided by
+    # trajectory, never cut out of the depth). Empty: every agent shares this frame, as before.
+    def _list(name):
+        try:
+            return list(ast.literal_eval(LaunchConfiguration(name).perform(context) or '[]'))
+        except Exception as e:
+            raise RuntimeError(f"Failed to parse {name}: {e}")
+    relloc_agents = [int(k) for k in _list('relloc_agents')]
+    ignored_agents = [int(k) for k in _list('ignored_agents')]
+    agent_frames = [str(f) for f in _list('agent_frames')]
+    gated_frames = [str(f) for f in _list('gated_frames')]
+    tracked_topic = LaunchConfiguration('tracked_topic').perform(context)
+    # (a parameter given as an empty list has no type in ROS 2: only the non-empty ones are passed)
+    gate_agent = {k: v for k, v in (('relloc_agents', relloc_agents), ('ignored_agents', ignored_agents),
+                                   ('agent_frames', agent_frames)) if v}
+    if tracked_topic:
+        gate_agent['tracked_topic'] = tracked_topic
+    gate_mapper = {'gated_frames': gated_frames} if gated_frames else {}
+    if tracked_topic and gated_frames:
+        gate_mapper['tracked_topic'] = tracked_topic
+
     # Config file paths
     config_mapper = os.path.join(
         get_package_share_directory('mapping_util'),
@@ -107,7 +130,8 @@ def launch_nodes(context, *args, **kwargs):
                 {'agent_frame': agent_frame},
                 {'swarm_frames': swarm_frames},
                 {'filter_radius': 0.45},
-                {'save_stats': save_stats}
+                {'save_stats': save_stats},
+                gate_mapper
             ],
             # prefix=['xterm -fa default -fs 10 -xrm "XTerm*selectToClipboard: true" -e gdb -ex run --args'],
             # prefix=['xterm -fa default -fs 10 -hold -e'],
@@ -129,7 +153,8 @@ def launch_nodes(context, *args, **kwargs):
             {'goal': goal_position},
             {'use_mapping_util': use_mapping_util},
             {'planner_active': planner_active},
-            {'save_stats': save_stats}
+            {'save_stats': save_stats},
+            gate_agent
         ],
         prefix=['chrt -f 50'],
         # prefix=['xterm -fa default -fs 10 -xrm "XTerm*selectToClipboard: true" -e gdb -ex run --args'],
@@ -167,6 +192,9 @@ def generate_launch_description():
     ))
     ld.add_action(DeclareLaunchArgument('agent_frame', default_value='agent_0'))
     ld.add_action(DeclareLaunchArgument('swarm_frames', default_value="['agent_0']"))
+    for name in ('relloc_agents', 'ignored_agents', 'agent_frames', 'gated_frames'):
+        ld.add_action(DeclareLaunchArgument(name, default_value='[]'))
+    ld.add_action(DeclareLaunchArgument('tracked_topic', default_value=''))
 
     # Add node actions via opaque function
     ld.add_action(OpaqueFunction(function=launch_nodes))

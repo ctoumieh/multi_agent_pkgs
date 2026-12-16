@@ -64,6 +64,9 @@ private:
 
   // create the subscriber vector for the other agents
   void CreateTrajectorySubsriberVector();
+  // the other agents this step waits for and avoids (tracked_now_), from relloc_agents / ignored_agents and swarm_tf_node's tracked set
+  void UpdateTrackedPeers();
+  void TrackedCallback(const ::std_msgs::msg::String::SharedPtr &msg);
 
   // trajectory subscriber callback function
   void TrajectoryOtherAgentsCallback(
@@ -452,6 +455,18 @@ private:
   // the width (m) of the map window's border the corridor keeps out of: the map's inflation (inflation_dist of the map
   // builder), as obstacles beyond the window are not in the map and their inflation does not reach into it
   double corridor_border_;
+  // the other drones per frame mode (16 Dec 2026; launch: drone_launch.py.j2): by default every agent shares this one's frame, its
+  // trajectory on /agent_<k>/traj_full, always waited for and avoided. relloc_agents: placed only through relloc, by swarm_tf_node,
+  // which publishes their trajectories in this frame on /agent_<k>/traj_relloc and the frames it places right now on tracked_topic;
+  // waited for and avoided only while there (within tracked_timeout_s). ignored_agents: no common frame, never (they stay in the
+  // depth map, the map builder does not cut them out).
+  ::std::vector<bool> relloc_agent_, ignored_agent_, tracked_set_, tracked_now_;
+  ::std::vector<::std::string> agent_frames_;
+  ::std::string tracked_topic_;
+  double tracked_timeout_s_;
+  double tracked_time_ = -1e18;
+  ::std::mutex tracked_mtx_;
+  ::rclcpp::Subscription<::std_msgs::msg::String>::SharedPtr tracked_sub_;
   // random number generator for simulated tracking noise
   std::mt19937 rng_;
 

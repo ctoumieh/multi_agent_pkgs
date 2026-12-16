@@ -1,3 +1,4 @@
+#include <sstream>
 #include "map_builder.hpp"
 #include <algorithm>
 #include <cstring>
@@ -474,6 +475,10 @@ MapBuilder::MapBuilder() : ::rclcpp::Node("map_builder") {
   voxel_grid_pub_ = create_publisher<::env_builder_msgs::msg::VoxelGridStamped>(
       vg_pub_topic, 10);
   health_pub_ = create_publisher<std_msgs::msg::String>("/drone_health", 10);
+  if (!tracked_topic_.empty()) {
+    tracked_sub_ = create_subscription<std_msgs::msg::String>(
+        tracked_topic_, 10, ::std::bind(&MapBuilder::TrackedCallback, this, ::std::placeholders::_1));
+  }
 
   ::std::string frustum_pub_topic = "agent_" + std::to_string(id_) + "/fov";
   frustum_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
@@ -559,6 +564,9 @@ void MapBuilder::DeclareRosParameters() {
   declare_parameter("projective_splat", 0.75);
   declare_parameter("projective_sample_radius", 0.25);
   declare_parameter("swarm_frames", std::vector<std::string>());
+  declare_parameter("gated_frames", std::vector<std::string>());
+  declare_parameter("tracked_topic", "");
+  declare_parameter("tracked_timeout_s", 0.5);
   declare_parameter("filter_radius", 0.45);
   declare_parameter("drone_depth_min", 0.4);
   declare_parameter("drone_depth_max", 1.2);
@@ -628,6 +636,9 @@ void MapBuilder::InitializeRosParameters() {
   use_vision_ = get_parameter("use_vision").as_bool();
   save_stats_ = get_parameter("save_stats").as_bool();
   swarm_frames_ = get_parameter("swarm_frames").as_string_array();
+  gated_frames_ = get_parameter("gated_frames").as_string_array();
+  tracked_topic_ = get_parameter("tracked_topic").as_string();
+  tracked_timeout_s_ = get_parameter("tracked_timeout_s").as_double();
   filter_radius_ = get_parameter("filter_radius").as_double();
   drone_depth_min_ = get_parameter("drone_depth_min").as_double();
   drone_depth_max_ = get_parameter("drone_depth_max").as_double();
@@ -637,6 +648,34 @@ void MapBuilder::InitializeRosParameters() {
   swarm_frames_.erase(
       std::remove(swarm_frames_.begin(), swarm_frames_.end(), agent_frame_),
       swarm_frames_.end());
+}
+
+
+void MapBuilder::TrackedCallback(const ::std_msgs::msg::String::SharedPtr msg) {
+  const double now = this->get_clock()->now().seconds();
+  std::map<std::string, double> since;
+  std::istringstream in(msg->data);
+  std::string frame;
+  std::lock_guard<std::mutex> lk(tracked_mtx_);
+  const bool fresh = now - tracked_time_ <= tracked_timeout_s_;
+  while (in >> frame) {
+    const auto it = tracked_since_.find(frame);
+    since[frame] = (fresh && it != tracked_since_.end()) ? it->second : now;  // a stale set starts every frame anew
+  }
+  tracked_since_ = since;
+  tracked_time_ = now;
+}
+
+bool MapBuilder::CutDrone(const std::string &frame, double cloud_stamp) {
+  if (std::find(gated_frames_.begin(), gated_frames_.end(), frame) == gated_frames_.end()) {
+    return true;  // a drone in this one's frame: always cut out
+  }
+  std::lock_guard<std::mutex> lk(tracked_mtx_);
+  if (this->get_clock()->now().seconds() - tracked_time_ > tracked_timeout_s_) {
+    return false;
+  }
+  const auto it = tracked_since_.find(frame);
+  return it != tracked_since_.end() && cloud_stamp >= it->second;
 }
 
 // -------------------------------------------------------------------------
@@ -772,7 +811,11 @@ void MapBuilder::PointCloudCallback(
   std::vector<DroneSphere> drone_spheres;
   const float s = static_cast<float>(filter_radius_);
 
+  const double cloud_stamp = rclcpp::Time(msg->header.stamp).seconds();
   for (const auto &frame : swarm_frames_) {
+    if (!CutDrone(frame, cloud_stamp)) {
+      continue;  // placed only through relloc and not now: its points stay in the cloud
+    }
     try {
       // No waiting for another drone's pose. A cloud is 0.2-0.3 s old when it gets here and the poses arrive 20-50 ms after
       // their stamps, so the sample for the cloud's stamp is in the buffer, or it is not coming (no relloc lock on that drone
@@ -825,8 +868,8 @@ void MapBuilder::PointCloudCallback(
         }
       }
     } catch (tf2::TransformException &ex) {
-      RCLCPP_ERROR(this->get_logger(), "TF failure for drone %s: %s",
-                   frame.c_str(), ex.what());
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000, "TF failure for drone %s: %s (its points stay)",
+                           frame.c_str(), ex.what());
       continue;
     }
   }
