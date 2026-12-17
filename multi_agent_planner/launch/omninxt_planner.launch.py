@@ -79,7 +79,10 @@ def launch_nodes(context, *args, **kwargs):
     occupied_threshold = 1
     free_threshold = -1
     voxel_min_val = -2
-    voxel_max_val = 10 
+    # a voxel's counter, +1 for each cloud with >= min_points_per_voxel points in it, -1 for each cloud whose ray crosses it, held in
+    # [voxel_min_val, voxel_max_val]; occupied at >= occupied_threshold, free at <= free_threshold. With +2 (10 until 17 Dec 2026) a
+    # voxel seen occupied is free again after 3 clearing clouds instead of 11; a free one (-2) is occupied after 3 clouds with points
+    voxel_max_val = 2
     potential_dist = 0.6
     n_it_decomp = 72 # 42 for 0.3 voxel size
     potential_dist_max = 1.2
