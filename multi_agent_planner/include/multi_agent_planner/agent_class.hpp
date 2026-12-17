@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <array>
+#include <atomic>
 #include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <mutex>
@@ -200,8 +201,10 @@ private:
   // clear the borders of the voxel grid
   void ClearBoundary(::voxel_grid_util::VoxelGrid &voxel_grid);
 
-  // clear the unknown voxels around the initial position
+  // clear the unknown voxels around the initial position (the start box: +-kInitClearXY in x and y, +-kInitClearZ in z)
   void ClearInitialPositionVoxels(::voxel_grid_util::VoxelGrid &voxel_grid);
+  static constexpr double kInitClearXY = 1.0;
+  static constexpr double kInitClearZ = 0.3;
 
   // get distance squared between vectors
   double GetDistanceSquared(::std::vector<double> &p1,
@@ -459,6 +462,10 @@ private:
   // you want the initial state to be the one in the launch file and to start
   // planning immediately
   bool planning_active_;
+  // the start box is cleared in every map from "Start planning" until the agent's planned position leaves it (17 Dec 2026): the
+  // drone's own voxels and the column the cameras cannot see are unknown at the start (every map of nxt10's 05:34 depth flight),
+  // and the planner needs a free start; once out, the voxels near the start are no longer taken as free unseen
+  ::std::atomic<bool> init_clear_active_{false};
   // use separation planes from the safety node (enable for real drones, disable
   // for simulation)
   bool use_safety_planes_;

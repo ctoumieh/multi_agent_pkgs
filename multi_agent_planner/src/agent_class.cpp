@@ -327,6 +327,17 @@ void Agent::TrajPlanningIteration() {
       }
     }
 
+    // out of the start box: its unknown voxels are no longer cleared in the maps that follow
+    if (init_clear_active_ && state_ini_.size() >= 3 && state_curr_.size() >= 3) {
+      const double dx = state_curr_[0] - state_ini_[0], dy = state_curr_[1] - state_ini_[1],
+                   dz = state_curr_[2] - state_ini_[2];
+      if (::std::abs(dx) > kInitClearXY || ::std::abs(dy) > kInitClearXY || ::std::abs(dz) > kInitClearZ) {
+        init_clear_active_ = false;
+        RCLCPP_INFO(get_logger(), "left the start box (%+.2f, %+.2f, %+.2f m from the start): its unknown voxels stay unknown from now on",
+                    dx, dy, dz);
+      }
+    }
+
     state_hist_stamp_.push_back(double(t_wall_ms) * 1e-3);
 
     // save the current state
@@ -2640,8 +2651,8 @@ void Agent::ClearBoundary(::voxel_grid_util::VoxelGrid &voxel_grid) {
 void Agent::ClearInitialPositionVoxels(
     ::voxel_grid_util::VoxelGrid &voxel_grid) {
   // Define the clearance box dimensions around initial position
-  const double clear_xy = 1.0; // ±1.0m in X and Y (forward/lateral)
-  const double clear_z = 0.3;  // ±0.3m in Z (vertical)
+  const double clear_xy = kInitClearXY; // ±1.0m in X and Y (forward/lateral)
+  const double clear_z = kInitClearZ;   // ±0.3m in Z (vertical)
 
   // Get the initial position
   ::Eigen::Vector3d init_pos(state_ini_[0], state_ini_[1], state_ini_[2]);
@@ -3236,7 +3247,7 @@ void Agent::VoxelGridResponseCallback(
     voxel_grid_mtx_.lock();
     voxel_grid_ =
         ::mapping_util::ConvertVGMsgToVGUtil(voxel_grid_stamped.voxel_grid);
-    if (planning_active_) {
+    if (planning_active_ && init_clear_active_) {
       ClearInitialPositionVoxels(voxel_grid_);
     }
     voxel_grid_mtx_.unlock();
@@ -3292,7 +3303,7 @@ void Agent::MappingUtilVoxelGridCallback(
   voxel_grid_mtx_.lock();
   voxel_grid_ =
       ::mapping_util::ConvertVGMsgToVGUtil(voxel_grid_stamped.voxel_grid);
-  if (planning_active_) {
+  if (planning_active_ && init_clear_active_) {
     ClearInitialPositionVoxels(voxel_grid_);
   }
   voxel_grid_mtx_.unlock();
@@ -3342,6 +3353,7 @@ void Agent::StartPlanningCallback(
   traj_prev_ = traj_curr_;
 
   // clear voxels around initial position and set planning to active
+  init_clear_active_ = true;
   ClearInitialPositionVoxels(voxel_grid_);
   planning_active_ = true;
 }
