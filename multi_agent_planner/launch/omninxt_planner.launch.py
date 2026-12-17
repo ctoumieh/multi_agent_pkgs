@@ -128,7 +128,7 @@ def launch_nodes(context, *args, **kwargs):
                 {'use_vision': use_vision},
                 {'pointcloud_topic': pointcloud_topic},
                 {'agent_frame': agent_frame},
-                {'swarm_frames': swarm_frames},
+                *([{'swarm_frames': swarm_frames}] if swarm_frames else []),  # an empty list has no type in ROS 2
                 {'filter_radius': 0.45},
                 {'save_stats': save_stats},
                 gate_mapper
