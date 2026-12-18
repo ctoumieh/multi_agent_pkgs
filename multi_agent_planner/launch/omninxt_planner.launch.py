@@ -133,6 +133,11 @@ def launch_nodes(context, *args, **kwargs):
                 {'agent_frame': agent_frame},
                 *([{'swarm_frames': swarm_frames}] if swarm_frames else []),  # an empty list has no type in ROS 2
                 {'filter_radius': 0.45},
+                # the other drones' points: a sphere of 0.30 + 0.05 d m (d their distance), at most 0.55 m (d = 5 m, the map's
+                # horizontal reach); graded on the 17 Dec 2026 flights with relloc placement (map_builder.cpp)
+                {'drone_sphere_radius': 0.30},
+                {'drone_sphere_radius_per_m': 0.05},
+                {'drone_sphere_radius_max': 0.55},
                 {'save_stats': save_stats},
                 gate_mapper
             ],

@@ -583,6 +583,14 @@ void MapBuilder::DeclareRosParameters() {
   // median 0.15 m from its /tf position, 90 % within 0.26 m, 99 % within 0.50 m.
   declare_parameter("drone_filter_shape", "sphere");
   declare_parameter("drone_sphere_radius", 0.35);
+  // The sphere's radius grows with the drone's distance from this one: drone_sphere_radius + drone_sphere_radius_per_m * d,
+  // at most drone_sphere_radius_max (0: no cap). Graded on every 17 Dec 2026 flight with two or three drones (2745 views of
+  // a drone 0.8-4.2 m away, the sphere at the IMU where relloc placed it, 4.4-7.2 cm from the truth at the median, 16 cm at
+  // worst): the depth puts a drone 4-6 cm in front of its IMU below 2 m, 15-19 cm at 2.5-3.5 m (single views 30-55 cm),
+  // and it is mostly not seen beyond 3 m. Views that leave a voxel with >= 2 of its points outside: 0.35 m 1.7 % (from 2 m
+  // on), 0.30 + 0.05 d 0.4 % (none below 2.5 m), 0.45 m 0.4 %. Moving the centre toward this drone or up gained little.
+  declare_parameter("drone_sphere_radius_per_m", 0.0);
+  declare_parameter("drone_sphere_radius_max", 0.0);
 }
 
 void MapBuilder::InitializeRosParameters() {
@@ -644,6 +652,11 @@ void MapBuilder::InitializeRosParameters() {
   drone_depth_max_ = get_parameter("drone_depth_max").as_double();
   drone_filter_sphere_ = get_parameter("drone_filter_shape").as_string() == "sphere";
   drone_sphere_radius_ = get_parameter("drone_sphere_radius").as_double();
+  drone_sphere_radius_per_m_ = get_parameter("drone_sphere_radius_per_m").as_double();
+  drone_sphere_radius_max_ = get_parameter("drone_sphere_radius_max").as_double();
+  if (drone_filter_sphere_)
+    RCLCPP_INFO(get_logger(), "other drones cut out by a sphere of %.2f + %.3f d m%s", drone_sphere_radius_, drone_sphere_radius_per_m_,
+                drone_sphere_radius_max_ > 0.0 ? (", at most " + std::to_string(drone_sphere_radius_max_).substr(0, 4) + " m").c_str() : "");
 
   swarm_frames_.erase(
       std::remove(swarm_frames_.begin(), swarm_frames_.end(), agent_frame_),
@@ -835,7 +848,10 @@ void MapBuilder::PointCloudCallback(
                               t.transform.translation.z);
 
       if (drone_filter_sphere_) {
-        const float r = static_cast<float>(drone_sphere_radius_);
+        // larger with the distance: the depth's range error and the placement's
+        double radius = drone_sphere_radius_ + drone_sphere_radius_per_m_ * (d_world - iso_sensor.translation()).norm();
+        if (drone_sphere_radius_max_ > 0.0) radius = std::min(radius, drone_sphere_radius_max_);
+        const float r = static_cast<float>(radius);
         drone_spheres.push_back({static_cast<float>(d_world.x()),
                                  static_cast<float>(d_world.y()),
                                  static_cast<float>(d_world.z()), r * r});

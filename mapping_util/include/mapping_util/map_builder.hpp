@@ -127,6 +127,8 @@ private:
   bool CutDrone(const std::string &frame, double cloud_stamp);
   bool drone_filter_sphere_ = true;
   double drone_sphere_radius_ = 0.35;
+  double drone_sphere_radius_per_m_ = 0.0;  // radius = drone_sphere_radius_ + this * distance, capped by
+  double drone_sphere_radius_max_ = 0.0;    // this when > 0
   double filter_radius_;
   double drone_depth_min_, drone_depth_max_;
 
