@@ -504,9 +504,20 @@ MapBuilder::MapBuilder() : ::rclcpp::Node("map_builder") {
         std::make_shared<depth_estimation_ros2::srv::GetCameraInfo::Request>();
     auto result = camera_info_client_->async_send_request(request);
 
-    if (rclcpp::spin_until_future_complete(this->get_node_base_interface(),
-                                           result) ==
-        rclcpp::FutureReturnCode::SUCCESS) {
+    // A question can get lost while the two programs are still finding each
+    // other. Without a time limit the map builder would wait for ever.
+    auto answer = rclcpp::spin_until_future_complete(
+        this->get_node_base_interface(), result, std::chrono::seconds(3));
+    while (rclcpp::ok() && answer == rclcpp::FutureReturnCode::TIMEOUT) {
+      RCLCPP_WARN(this->get_logger(),
+                  "No answer from the depth node, asking again.");
+      camera_info_client_->remove_pending_request(result);
+      result = camera_info_client_->async_send_request(request);
+      answer = rclcpp::spin_until_future_complete(
+          this->get_node_base_interface(), result, std::chrono::seconds(3));
+    }
+
+    if (answer == rclcpp::FutureReturnCode::SUCCESS) {
       cameras_ = result.get()->cameras;
       RCLCPP_INFO(this->get_logger(), "Successfully received camera info.");
     } else {
@@ -591,6 +602,9 @@ void MapBuilder::DeclareRosParameters() {
   // on), 0.30 + 0.05 d 0.4 % (none below 2.5 m), 0.45 m 0.4 %. Moving the centre toward this drone or up gained little.
   declare_parameter("drone_sphere_radius_per_m", 0.0);
   declare_parameter("drone_sphere_radius_max", 0.0);
+  // The depth node looks for this name before it sends a cloud for every image
+  // set: the fault cured below (points on the border) comes with the clouds.
+  declare_parameter("border_fault_cured", true);
 }
 
 void MapBuilder::InitializeRosParameters() {
